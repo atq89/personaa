@@ -53,6 +53,7 @@ class _AssistantShellState extends State<AssistantShell>
   bool _needsSetup = false;
   bool _locked = false;
   bool _appLockEnabled = true;
+  String? _lockError;
   final LocalAuthentication _auth = LocalAuthentication();
   final ApiClient _api = ApiClient();
   final DeviceBridge _device = DeviceBridge();
@@ -93,12 +94,20 @@ class _AssistantShellState extends State<AssistantShell>
         options: const AuthenticationOptions(biometricOnly: false, stickyAuth: true),
       );
       if (ok && mounted) {
-        setState(() => _locked = false);
+        setState(() {
+          _locked = false;
+          _lockError = null;
+        });
       }
     } on MissingPluginException {
       if (mounted) setState(() => _locked = false);
-    } on PlatformException {
-      // User cancelled or auth unavailable; keep locked so user can retry.
+    } on PlatformException catch (e) {
+      if (!mounted) return;
+      if (e.code == 'NotAvailable' || e.code == 'NotEnrolled' || e.code == 'PasscodeNotSet') {
+        setState(() => _locked = false);
+      } else {
+        setState(() => _lockError = e.message ?? e.code);
+      }
     }
   }
 
@@ -167,6 +176,14 @@ class _AssistantShellState extends State<AssistantShell>
                   icon: const Icon(Icons.lock_open),
                   label: const Text('Unlock with Biometrics / PIN'),
                 ),
+                if (_lockError != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    _lockError!,
+                    textAlign: TextAlign.center,
+                    style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                  ),
+                ],
               ],
             ),
           ),
