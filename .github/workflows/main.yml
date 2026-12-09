@@ -18,7 +18,9 @@ jobs:
         with:
           channel: 'stable'
       - run: |
-          if [ -f "personaa/pubspec.yaml" ]; then cd personaa; fi
+          PUBSPEC=$(find . -maxdepth 4 -name pubspec.yaml | grep -v '/mobile/' | head -n 1)
+          if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml not found. Repo contents:"; find . -maxdepth 3; exit 1; fi
+          cd "$(dirname "$PUBSPEC")"
           flutter pub get
           flutter analyze
           flutter test
@@ -38,7 +40,9 @@ jobs:
         with:
           channel: 'stable'
       - run: |
-          if [ -f "personaa/pubspec.yaml" ]; then cd personaa; fi
+          PUBSPEC=$(find . -maxdepth 4 -name pubspec.yaml | grep -v '/mobile/' | head -n 1)
+          if [ -z "$PUBSPEC" ]; then echo "pubspec.yaml not found. Repo contents:"; find . -maxdepth 3; exit 1; fi
+          cd "$(dirname "$PUBSPEC")"
           flutter pub get
           flutter build ios --release --no-codesign
           mkdir -p build/ios/ipa/Payload "$GITHUB_WORKSPACE/dist"
