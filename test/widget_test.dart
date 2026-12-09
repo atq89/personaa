@@ -1,9 +1,163 @@
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:personaa/main.dart';
+import 'package:personaa/services/local_engine.dart';
+import 'package:personaa/services/pii_guard.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  setUp(() {
+    SharedPreferences.setMockInitialValues({});
+  });
+
   testWidgets('App builds without crashing', (WidgetTester tester) async {
     await tester.pumpWidget(const PersonalAssistantApp());
     expect(find.byType(PersonalAssistantApp), findsOneWidget);
+  });
+
+  test('Standalone LocalEngine handles messages, goals, sleep hours, and calls',
+      () async {
+    final engine = LocalEngine();
+    await engine.updateProfile({'name': 'Ahmed', 'setup_completed': 1});
+
+    expect(
+      engine.isInSleepHours(DateTime(2026, 12, 9, 23, 30), '23:00', '07:00'),
+      isTrue,
+    );
+    expect(
+      engine.isInSleepHours(DateTime(2026, 12, 10, 10, 0), '23:00', '07:00'),
+      isFalse,
+    );
+
+    final msg = await engine.ingestMessage(
+      channel: 'whatsapp',
+      senderName: 'Khalid',
+      senderAddress: '+966500',
+      subject: '',
+      body: 'عندنا مشكلة عطل في النظام',
+      externalId: 'wa-1',
+    );
+    expect(msg.intentType, 'problem_reported');
+    expect(msg.actionRequired, isTrue);
+
+    final goal = await engine.createGoal(
+      title: 'Read 12 books',
+      category: 'career',
+      targetDate: '2026-12-31',
+      reminderHhmm: '20:00',
+    );
+    expect(goal.lastTip.isNotEmpty, isTrue);
+
+    final call1 = await engine.freeCallTurn(
+      callSid: 'c1',
+      callerNumber: '+966555',
+      speech: '',
+    );
+    expect(call1['say'].toString(), contains('Ahmed'));
+
+    final call2 = await engine.freeCallTurn(
+      callSid: 'c1',
+      callerNumber: '+966555',
+      speech: 'مرحباً أريد حجز موعد',
+    );
+    expect(call2['say'].toString(), isNotEmpty);
+
+    final reply = await engine.askAgent('Summarize my messages and calls');
+    expect(reply, contains('Khalid'));
+
+    final trackReply = await engine.askAgent(
+      'Find walking and running tracks near me',
+      lat: 24.7136,
+      lon: 46.6753,
+    );
+    expect(trackReply, contains('24.7136'));
+
+    final devReply = await engine.askAgent('Check my AC, smart TV, and car');
+    expect(devReply, contains('Home Assistant'));
+
+    final voiceMsg = await engine.ingestVoiceMessage(
+      channel: 'whatsapp',
+      senderName: 'Lina',
+      senderAddress: '+966511',
+      audioBytes: Uint8List.fromList([1, 2, 3, 4]),
+    );
+    expect(voiceMsg.transcript, isNotEmpty);
+
+    final briefing = await engine.buildDailyBriefing(lat: 24.7136, lon: 46.6753);
+    expect(briefing, isNotEmpty);
+
+    final masked = PiiGuard.mask(
+      'Call Ahmed at +966501234567 or ahmed@example.com, ID 1234567890 on 2026-12-09',
+      knownNames: ['Ahmed'],
+    );
+    expect(masked.maskedText, isNot(contains('ahmed@example.com')));
+    expect(masked.maskedText, isNot(contains('+966501234567')));
+    expect(masked.maskedText, isNot(contains('1234567890')));
+    expect(masked.maskedText, isNot(contains('Ahmed')));
+    expect(masked.maskedText, contains('2026-12-09'));
+    expect(
+      PiiGuard.unmask(masked.maskedText, masked.tokenMap),
+      'Call Ahmed at +966501234567 or ahmed@example.com, ID 1234567890 on 2026-12-09',
+    );
+
+    final prefs = await SharedPreferences.getInstance();
+    final storedMsgs = prefs.getString('pa_messages') ?? '';
+    expect(storedMsgs.startsWith('enc_v1:'), isTrue);
+    expect(storedMsgs, isNot(contains('Khalid')));
+
+    await engine.bookAppointment(
+      title: 'Deep Work',
+      withPerson: 'Team',
+      startIso: '2026-12-10T10:00',
+    );
+    final mem = await engine.getLifestyleMemory();
+    expect((mem['frequent_contacts'] as Map)['Khalid'], 1);
+    expect(mem['preferred_hours'], contains('10:00'));
+
+    final judgment = await engine.judgeGoalAlignment('Meeting at 20:00');
+    expect(judgment, contains('Conflict warning'));
+
+    final backupJson = await engine.exportEncryptedBackup('StrongPass99');
+    expect(backupJson, isNot(contains('Khalid')));
+    expect(backupJson, isNot(contains('Read 12 books')));
+
+    // Simulate brand-new wiped device
+    SharedPreferences.setMockInitialValues({});
+    final newPhoneEngine = LocalEngine();
+    await expectLater(
+      newPhoneEngine.importEncryptedBackup('WrongPass', backupJson),
+      throwsException,
+    );
+    await newPhoneEngine.importEncryptedBackup('StrongPass99', backupJson);
+    final restoredMsgs = await newPhoneEngine.fetchMessages();
+    final restoredGoals = await newPhoneEngine.fetchGoals();
+    expect(restoredMsgs.length, 2);
+    expect(restoredGoals.first.title, 'Read 12 books');
+
+    await newPhoneEngine.updateProfile({'assistant_style': 'coach'});
+    await newPhoneEngine.createGoal(
+      title: 'Play guitar',
+      category: 'personal',
+      targetDate: '',
+      reminderHhmm: '21:00',
+      priority: 'fun',
+    );
+    await newPhoneEngine.createGoal(
+      title: 'Pass medical exam',
+      category: 'career',
+      targetDate: '2026-12-20',
+      reminderHhmm: '08:00',
+      priority: 'critical',
+      horizon: 'weekly',
+    );
+    final sorted = await newPhoneEngine.fetchGoals();
+    expect(sorted.first.priority, 'critical');
+    expect(sorted.first.horizon, 'weekly');
+    expect(sorted.last.priority, 'fun');
+    expect(sorted.first.lastTip, contains("Let's push on"));
+    final align = await newPhoneEngine.judgeGoalAlignment('Check schedule');
+    expect(align, contains('weekly'));
+    // Fresh goals created just now should not trigger another tip right away.
+    expect(await newPhoneEngine.maybeRefreshPeriodicGoalTips(), isNull);
   });
 }

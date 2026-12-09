@@ -39,6 +39,13 @@ dependencies:
   device_calendar: ^4.3.3
   google_sign_in: ^6.2.1
   url_launcher: ^6.3.0
+  geolocator: ^13.0.2
+  file_picker: ^8.1.7
+  flutter_secure_storage: ^9.2.4
+  local_auth: ^2.3.0
+  flutter_local_notifications: ^18.0.1
+  timezone: ^0.9.4
+  cryptography: ^2.7.0
   cupertino_icons: ^1.0.8
 
 dev_dependencies:
