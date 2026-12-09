@@ -1,0 +1,57 @@
+name: Build Personaa (Android APK)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [ main, master ]
+
+jobs:
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+          cache: 'gradle'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: 'stable'
+          cache: true
+
+      - name: Verify project, test, and build APK
+        run: |
+          PUBSPEC=$(find . -maxdepth 4 -name pubspec.yaml | grep -v '/mobile/' | head -n 1)
+          if [ -z "$PUBSPEC" ]; then
+            echo "pubspec.yaml not found."
+            find . -maxdepth 3
+            exit 1
+          fi
+          cd "$(dirname "$PUBSPEC")"
+
+          if [ ! -f "assets/personaa_logo.png" ]; then
+            echo "Missing required asset: assets/personaa_logo.png (declared in pubspec.yaml)"
+            exit 1
+          fi
+
+          if [ -f "android/gradlew" ]; then
+            chmod +x android/gradlew
+          fi
+
+          flutter --version
+          flutter pub get
+          flutter analyze --no-fatal-infos lib test
+          flutter test
+          flutter build apk --release
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/dist/app-release.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Personaa-Android-APK
+          path: dist/app-release.apk
+          if-no-files-found: error
