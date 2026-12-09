@@ -17,16 +17,18 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - working-directory: personaa
-        run: |
+      - run: |
+          if [ -f "personaa/pubspec.yaml" ]; then cd personaa; fi
           flutter pub get
           flutter analyze
           flutter test
           flutter build apk --release
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp build/app/outputs/flutter-apk/app-release.apk "$GITHUB_WORKSPACE/dist/app-release.apk"
       - uses: actions/upload-artifact@v4
         with:
           name: Personaa-Android-APK
-          path: personaa/build/app/outputs/flutter-apk/app-release.apk
+          path: dist/app-release.apk
 
   build-ios:
     runs-on: macos-latest
@@ -35,14 +37,14 @@ jobs:
       - uses: subosito/flutter-action@v2
         with:
           channel: 'stable'
-      - working-directory: personaa
-        run: |
+      - run: |
+          if [ -f "personaa/pubspec.yaml" ]; then cd personaa; fi
           flutter pub get
           flutter build ios --release --no-codesign
-          mkdir -p build/ios/ipa/Payload
+          mkdir -p build/ios/ipa/Payload "$GITHUB_WORKSPACE/dist"
           cp -R build/ios/iphoneos/Runner.app build/ios/ipa/Payload/
-          cd build/ios/ipa && zip -r Personaa-ios-unsigned.ipa Payload
+          (cd build/ios/ipa && zip -r "$GITHUB_WORKSPACE/dist/Personaa-ios-unsigned.ipa" Payload)
       - uses: actions/upload-artifact@v4
         with:
           name: Personaa-iOS-IPA
-          path: personaa/build/ios/ipa/Personaa-ios-unsigned.ipa
+          path: dist/Personaa-ios-unsigned.ipa
