@@ -32,6 +32,21 @@
 	<string>Personal Assistant checks your calendar to schedule appointments outside sleeping hours.</string>
 	<key>NSCalendarsFullAccessUsageDescription</key>
 	<string>Personal Assistant reads and writes calendar appointments on your behalf.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Personaa uses your location for local weather, prayer times, walking/running tracks, and nearby places.</string>
+	<key>NSFaceIDUsageDescription</key>
+	<string>Personaa uses Face ID to lock your personal messages, calls, and smart home controls.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Personaa connects to nearby Bluetooth devices such as smartwatches, cars, locks, and home sensors.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Personaa discovers nearby smart TVs, ACs, air purifiers, fridges, and smart home hubs on your Wi-Fi.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_hap._tcp</string>
+		<string>_matter._tcp</string>
+		<string>_googlecast._tcp</string>
+		<string>_airplay._tcp</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>
