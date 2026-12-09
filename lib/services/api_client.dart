@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
+import 'gemini_models.dart';
 import 'local_engine.dart';
 
 class ApiClient {
@@ -58,26 +59,23 @@ class ApiClient {
       return {'ok': false, 'detail': 'Please paste your Gemini API key first.'};
     }
     try {
-      final directRes = await http
-          .post(
-            Uri.parse(
-              'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmed',
-            ),
-            headers: {'Content-Type': 'application/json'},
-            body: jsonEncode({
-              'contents': [
-                {
-                  'parts': [
-                    {'text': 'Reply with OK only.'}
-                  ]
-                }
-              ],
-            }),
-          )
-          .timeout(const Duration(seconds: 12));
+      final directRes = await GeminiModelResolver.generateContent(
+        apiKey: trimmed,
+        payload: {
+          'contents': [
+            {
+              'parts': [
+                {'text': 'Reply with OK only.'}
+              ]
+            }
+          ],
+        },
+        timeout: const Duration(seconds: 12),
+      );
       if (directRes.statusCode == 200) {
         await saveLocalGeminiKey(trimmed);
-        return {'ok': true, 'detail': 'Gemini API key verified!'};
+        final activeModel = await GeminiModelResolver.getSavedModel();
+        return {'ok': true, 'detail': 'Gemini API key verified ($activeModel)!'};
       }
       final body = jsonDecode(directRes.body) as Map<String, dynamic>;
       final errMsg = (body['error'] as Map<String, dynamic>?)?['message'] ??

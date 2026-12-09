@@ -8,6 +8,7 @@ import 'notification_service.dart';
 import 'pii_guard.dart';
 import 'secure_vault.dart';
 import 'encrypted_store.dart';
+import 'gemini_models.dart';
 
 class LocalEngine {
   final SecureVault vault = SecureVault();
@@ -181,23 +182,17 @@ class LocalEngine {
     final openAiKey = await vault.readSecret(_kOpenAiKey);
     if (openAiKey.isNotEmpty) {
       try {
-        final resp = await http
-            .post(
-              Uri.parse('https://api.openai.com/v1/chat/completions'),
-              headers: {
-                'Authorization': 'Bearer $openAiKey',
-                'Content-Type': 'application/json',
-              },
-              body: jsonEncode({
-                'model': 'gpt-4o-mini',
-                'messages': [
-                  {'role': 'user', 'content': safePrompt}
-                ],
-                'temperature': 0.4,
-                'max_tokens': 500,
-              }),
-            )
-            .timeout(const Duration(seconds: 20));
+        final resp = await OpenAiModelResolver.chatCompletion(
+          apiKey: openAiKey,
+          payload: {
+            'messages': [
+              {'role': 'user', 'content': safePrompt}
+            ],
+            'temperature': 0.4,
+            'max_tokens': 500,
+          },
+          timeout: const Duration(seconds: 20),
+        );
         if (resp.statusCode == 200) {
           final data = jsonDecode(resp.body) as Map<String, dynamic>;
           final choices = data['choices'] as List<dynamic>? ?? [];
@@ -214,24 +209,20 @@ class LocalEngine {
       final geminiKey = await vault.readSecret(_kGeminiKey);
       if (geminiKey.isNotEmpty) {
         try {
-          final resp = await http
-              .post(
-                Uri.parse(
-                  'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$geminiKey',
-                ),
-                headers: {'Content-Type': 'application/json'},
-                body: jsonEncode({
-                  'contents': [
-                    {
-                      'parts': [
-                        {'text': safePrompt}
-                      ]
-                    }
-                  ],
-                  'generationConfig': {'temperature': 0.3, 'maxOutputTokens': 600},
-                }),
-              )
-              .timeout(const Duration(seconds: 20));
+          final resp = await GeminiModelResolver.generateContent(
+            apiKey: geminiKey,
+            payload: {
+              'contents': [
+                {
+                  'parts': [
+                    {'text': safePrompt}
+                  ]
+                }
+              ],
+              'generationConfig': {'temperature': 0.3, 'maxOutputTokens': 600},
+            },
+            timeout: const Duration(seconds: 20),
+          );
           if (resp.statusCode == 200) {
             final data = jsonDecode(resp.body) as Map<String, dynamic>;
             final candidates = data['candidates'] as List<dynamic>? ?? [];
@@ -1002,31 +993,37 @@ class LocalEngine {
         : '(node(around:2000,$lat,$lon)["amenity"~"mosque|restaurant|cafe|pharmacy|hospital"];'
             'node(around:2000,$lat,$lon)["leisure"="fitness_centre"];)';
     final overpassQuery = '[out:json][timeout:8];$filter;out center 15;';
-    try {
-      final resp = await http
-          .post(
-            Uri.parse('https://overpass-api.de/api/interpreter'),
-            headers: {'Content-Type': 'application/x-www-form-urlencoded'},
-            body: 'data=${Uri.encodeQueryComponent(overpassQuery)}',
-          )
-          .timeout(const Duration(seconds: 9));
-      if (resp.statusCode != 200) return [];
-      final elements = (jsonDecode(resp.body) as Map)['elements'] as List? ?? [];
-      final seen = <String>{};
-      final results = <Map<String, String>>[];
-      for (final el in elements) {
-        final tags = (el as Map)['tags'] as Map?;
-        if (tags == null) continue;
-        final name = (tags['name:en'] ?? tags['name'] ?? '').toString().trim();
-        if (name.isEmpty || !seen.add(name)) continue;
-        final kind = (tags['leisure'] ?? tags['amenity'] ?? tags['highway'] ?? 'place').toString();
-        results.add({'name': name, 'type': kind});
-        if (results.length >= 10) break;
-      }
-      return results;
-    } catch (_) {
-      return [];
+    const mirrors = [
+      'https://overpass-api.de/api/interpreter',
+      'https://overpass.kumi.systems/api/interpreter',
+      'https://maps.mail.ru/osm/tools/overpass/api/interpreter',
+    ];
+    for (final endpoint in mirrors) {
+      try {
+        final resp = await http
+            .post(
+              Uri.parse(endpoint),
+              headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+              body: 'data=${Uri.encodeQueryComponent(overpassQuery)}',
+            )
+            .timeout(const Duration(seconds: 8));
+        if (resp.statusCode != 200) continue;
+        final elements = (jsonDecode(resp.body) as Map)['elements'] as List? ?? [];
+        final seen = <String>{};
+        final results = <Map<String, String>>[];
+        for (final el in elements) {
+          final tags = (el as Map)['tags'] as Map?;
+          if (tags == null) continue;
+          final name = (tags['name:en'] ?? tags['name'] ?? '').toString().trim();
+          if (name.isEmpty || !seen.add(name)) continue;
+          final kind = (tags['leisure'] ?? tags['amenity'] ?? tags['highway'] ?? 'place').toString();
+          results.add({'name': name, 'type': kind});
+          if (results.length >= 10) break;
+        }
+        return results;
+      } catch (_) {}
     }
+    return [];
   }
 
   Future<List<Map<String, dynamic>>> fetchSmartDevices() async {
