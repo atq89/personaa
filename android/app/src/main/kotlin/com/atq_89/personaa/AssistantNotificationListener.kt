@@ -21,7 +21,10 @@ class AssistantNotificationListener : NotificationListenerService() {
             "org.telegram.messenger" to "telegram",
             "com.skype.raider" to "skype",
             "com.cisco.webex.meetings" to "webex",
-            "com.google.android.gm" to "email"
+            "com.google.android.gm" to "email",
+            "com.microsoft.office.outlook" to "email",
+            "com.samsung.android.email.provider" to "email",
+            "com.yahoo.mobile.client.android.mail" to "email"
         )
 
         fun drainQueue(context: android.content.Context): String {
@@ -33,10 +36,22 @@ class AssistantNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         val channel = CHANNEL_MAP[sbn.packageName] ?: return
         val extras = sbn.notification.extras
-        val title = extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
-        val text = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val title = (extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
+            ?: extras.getCharSequence(Notification.EXTRA_TITLE))?.toString()?.trim() ?: ""
+        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
+        val baseText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.mapNotNull { it?.toString()?.trim() }
+            ?.filter { it.isNotEmpty() }
+            ?.joinToString("\n") ?: ""
+        val text = when {
+            bigText.isNotEmpty() -> bigText
+            textLines.isNotEmpty() -> textLines
+            else -> baseText
+        }
         if (title.isEmpty() || text.isEmpty()) return
 
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)

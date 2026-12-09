@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../services/api_client.dart';
 import '../services/device_bridge.dart';
+import '../services/voice_service.dart';
 
 class AgentScreen extends StatefulWidget {
   final ApiClient api;
@@ -16,6 +17,22 @@ class _AgentScreenState extends State<AgentScreen> {
   final TextEditingController _controller = TextEditingController();
   final List<Map<String, String>> _history = [];
   bool _sending = false;
+  bool _voiceOn = true;
+
+  @override
+  void initState() {
+    super.initState();
+    VoiceService.isEnabled().then((v) {
+      if (mounted) setState(() => _voiceOn = v);
+    });
+  }
+
+  @override
+  void dispose() {
+    VoiceService.stop();
+    _controller.dispose();
+    super.dispose();
+  }
 
   static const _quickPrompts = [
     'Daily briefing',
@@ -49,6 +66,9 @@ class _AgentScreenState extends State<AgentScreen> {
         _history.add({'role': 'assistant', 'text': reply});
         _sending = false;
       });
+      if (_voiceOn) {
+        VoiceService.speak(reply, vault: widget.api.local.vault, force: true);
+      }
     } catch (e) {
       if (!mounted) return;
       setState(() {
@@ -117,6 +137,15 @@ class _AgentScreenState extends State<AgentScreen> {
                 ),
               ),
               const SizedBox(width: 8),
+              IconButton(
+                tooltip: _voiceOn ? 'Mute voice' : 'Unmute voice',
+                onPressed: () async {
+                  final next = !_voiceOn;
+                  await VoiceService.setEnabled(next);
+                  if (mounted) setState(() => _voiceOn = next);
+                },
+                icon: Icon(_voiceOn ? Icons.volume_up : Icons.volume_off),
+              ),
               IconButton.filled(
                 onPressed: () => _send(_controller.text),
                 icon: const Icon(Icons.send),

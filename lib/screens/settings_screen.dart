@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
 import '../services/device_bridge.dart';
+import '../services/voice_service.dart';
 import 'setup_wizard_screen.dart';
 
 class SettingsScreen extends StatefulWidget {
@@ -28,6 +29,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _countryCtrl = TextEditingController(text: 'Saudi Arabia');
   final _backendCtrl = TextEditingController();
   final _geminiCtrl = TextEditingController();
+  final _openAiCtrl = TextEditingController();
   final _haUrlCtrl = TextEditingController();
   final _haTokenCtrl = TextEditingController();
   final _twilioSidCtrl = TextEditingController();
@@ -38,9 +40,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _autoReplyMessages = false;
   bool _appLockEnabled = true;
   bool _piiMaskingEnabled = true;
+  bool _voiceEnabled = true;
+  bool _notifAccessEnabled = false;
   bool _geminiSet = false;
+  bool _openaiSet = false;
   bool _twilioSet = false;
   bool _loading = true;
+  String _openAiVoice = 'nova';
   String _kokoroVoice = 'af_heart';
   String _assistantStyle = 'mate';
   List<Map<String, String>> _kokoroVoices = [];
@@ -56,6 +62,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       _haUrlCtrl.text = prefs.getString('home_assistant_url') ?? '';
+      final voiceOn = await VoiceService.isEnabled();
+      final openAiVoice = await VoiceService.getOpenAiVoice();
+      bool notifOk = false;
+      try {
+        const ch = MethodChannel('personal_assistant/notifications');
+        notifOk = await ch.invokeMethod<bool>('isNotificationAccessEnabled') ?? false;
+      } catch (_) {}
       final p = await widget.api.fetchProfile();
       final voices = await widget.api.fetchKokoroVoices();
       if (!mounted) return;
@@ -73,8 +86,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _autoReplyMessages = p.autoReplyMessages;
         _appLockEnabled = p.appLockEnabled;
         _piiMaskingEnabled = p.piiMaskingEnabled;
+        _voiceEnabled = voiceOn;
+        _notifAccessEnabled = notifOk;
+        _openAiVoice = openAiVoice;
         _assistantStyle = p.assistantStyle;
         _geminiSet = p.geminiApiKeySet;
+        _openaiSet = p.openaiApiKeySet;
         _twilioSet = p.twilioConfigured;
         _kokoroVoice = p.kokoroVoice;
         _kokoroVoices = voices;
@@ -111,6 +128,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
     if (_geminiCtrl.text.trim().isNotEmpty) {
       payload['gemini_api_key'] = _geminiCtrl.text.trim();
     }
+    if (_openAiCtrl.text.trim().isNotEmpty) {
+      payload['openai_api_key'] = _openAiCtrl.text.trim();
+    }
     if (_twilioSidCtrl.text.trim().isNotEmpty) {
       payload['twilio_account_sid'] = _twilioSidCtrl.text.trim();
     }
@@ -121,8 +141,11 @@ class _SettingsScreenState extends State<SettingsScreen> {
       payload['twilio_phone_number'] = _twilioNumCtrl.text.trim();
     }
     try {
+      await VoiceService.setEnabled(_voiceEnabled);
+      await VoiceService.setOpenAiVoice(_openAiVoice);
       await widget.api.updateProfile(payload);
       _geminiCtrl.clear();
+      _openAiCtrl.clear();
       _twilioSidCtrl.clear();
       _twilioTokenCtrl.clear();
       await _load();
@@ -338,6 +361,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: const Text('Mask Personal Info Before AI'),
           subtitle: const Text('Redacts emails, phones, IDs & names before AI calls'),
         ),
+        SwitchListTile(
+          value: _voiceEnabled,
+          onChanged: (v) => setState(() => _voiceEnabled = v),
+          title: const Text('Speak Replies Aloud (Voice)'),
+          subtitle: const Text('Uses ChatGPT neural voice if OpenAI key is set, else device TTS'),
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: DropdownButtonFormField<String>(
+                initialValue: VoiceService.openAiVoices.contains(_openAiVoice)
+                    ? _openAiVoice
+                    : 'nova',
+                decoration: const InputDecoration(
+                  labelText: 'ChatGPT Voice (OpenAI TTS)',
+                  border: OutlineInputBorder(),
+                ),
+                items: VoiceService.openAiVoices
+                    .map((v) => DropdownMenuItem(value: v, child: Text(v)))
+                    .toList(),
+                onChanged: (v) => setState(() => _openAiVoice = v ?? 'nova'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            OutlinedButton.icon(
+              onPressed: () async {
+                await VoiceService.setOpenAiVoice(_openAiVoice);
+                await VoiceService.speak(
+                  'Hello! Personaa voice is ready.',
+                  vault: widget.api.local.vault,
+                  force: true,
+                );
+              },
+              icon: const Icon(Icons.volume_up),
+              label: const Text('Test'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 12),
         TextField(controller: _cityCtrl, decoration: const InputDecoration(labelText: 'City (Weather & Prayer)')),
         TextField(controller: _countryCtrl, decoration: const InputDecoration(labelText: 'Country')),
         const SizedBox(height: 12),
@@ -392,6 +455,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         TextField(
+          controller: _openAiCtrl,
+          obscureText: true,
+          decoration: InputDecoration(
+            labelText: _openaiSet
+                ? 'OpenAI API Key (ChatGPT + Neural Voice, leave blank to keep)'
+                : 'OpenAI API Key (optional, enables ChatGPT + Neural Voice)',
+          ),
+        ),
+        TextField(
           controller: _twilioSidCtrl,
           decoration: const InputDecoration(labelText: 'Twilio Account SID (optional)'),
         ),
@@ -439,6 +511,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           onPressed: () async {
             const ch = MethodChannel('personal_assistant/notifications');
             try {
+              await ch.invokeMethod('openAppDetailsSettings');
+            } catch (_) {}
+          },
+          child: const Text('1. App Info -> Allow Restricted Settings (if blocked)'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton(
+          onPressed: () async {
+            const ch = MethodChannel('personal_assistant/notifications');
+            try {
               await ch.invokeMethod('openNotificationAccessSettings');
             } on MissingPluginException {
               if (!context.mounted) return;
@@ -449,7 +531,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
               );
             }
           },
-          child: const Text('Enable WhatsApp / SMS / Teams Reader (Android)'),
+          child: Text(
+            '2. Enable WhatsApp / SMS / Email Reader (${_notifAccessEnabled ? 'ON' : 'OFF'})',
+          ),
         ),
         const Divider(height: 24),
         OutlinedButton.icon(

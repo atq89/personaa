@@ -9,6 +9,7 @@ class AssistantProfile {
   final String country;
   final String twilioPhoneNumber;
   final bool geminiApiKeySet;
+  final bool openaiApiKeySet;
   final bool twilioConfigured;
   final bool setupCompleted;
   final String kokoroVoice;
@@ -29,6 +30,7 @@ class AssistantProfile {
     required this.country,
     this.twilioPhoneNumber = '',
     this.geminiApiKeySet = false,
+    this.openaiApiKeySet = false,
     this.twilioConfigured = false,
     this.setupCompleted = false,
     this.kokoroVoice = 'af_heart',
@@ -50,6 +52,7 @@ class AssistantProfile {
         country: (json['country'] ?? 'Saudi Arabia') as String,
         twilioPhoneNumber: (json['twilio_phone_number'] ?? '') as String,
         geminiApiKeySet: (json['gemini_api_key_set'] ?? false) as bool,
+        openaiApiKeySet: (json['openai_api_key_set'] ?? false) as bool,
         twilioConfigured: (json['twilio_configured'] ?? false) as bool,
         setupCompleted: (json['setup_completed'] ?? 0) == 1,
         kokoroVoice: (json['kokoro_voice'] ?? 'af_heart') as String,

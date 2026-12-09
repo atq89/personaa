@@ -1,5 +1,6 @@
 import 'dart:io';
 import 'package:file_picker/file_picker.dart';
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
@@ -18,6 +19,7 @@ class InboxScreen extends StatefulWidget {
 class _InboxScreenState extends State<InboxScreen> {
   List<AssistantMessage> _messages = [];
   bool _loading = true;
+  bool _notifAccessEnabled = true;
   String? _error;
 
   @override
@@ -32,10 +34,16 @@ class _InboxScreenState extends State<InboxScreen> {
       _error = null;
     });
     try {
+      bool notifOk = true;
+      try {
+        const ch = MethodChannel('personal_assistant/notifications');
+        notifOk = await ch.invokeMethod<bool>('isNotificationAccessEnabled') ?? true;
+      } catch (_) {}
       final list = await widget.api.fetchMessages();
       if (!mounted) return;
       setState(() {
         _messages = list;
+        _notifAccessEnabled = notifOk;
         _loading = false;
       });
     } catch (e) {
@@ -186,9 +194,57 @@ class _InboxScreenState extends State<InboxScreen> {
                   ? RefreshIndicator(
                       onRefresh: _load,
                       child: ListView(
-                        children: const [
-                          Padding(
-                            padding: EdgeInsets.all(32),
+                        padding: const EdgeInsets.all(16),
+                        children: [
+                          if (!_notifAccessEnabled)
+                            Card(
+                              color: Colors.amber.shade50,
+                              child: Padding(
+                                padding: const EdgeInsets.all(14),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    const Text(
+                                      'Message & Email Reader is OFF',
+                                      style: TextStyle(fontWeight: FontWeight.bold),
+                                    ),
+                                    const SizedBox(height: 6),
+                                    const Text(
+                                      'To read WhatsApp, SMS, Teams, Telegram & Email notifications on Android:\n'
+                                      '1) Tap "App Info", then ⋮ (top-right) -> "Allow restricted settings"\n'
+                                      '2) Tap "Notification Access" and turn ON "Personal Assistant Message Reader".',
+                                    ),
+                                    const SizedBox(height: 10),
+                                    Wrap(
+                                      spacing: 8,
+                                      runSpacing: 8,
+                                      children: [
+                                        OutlinedButton(
+                                          onPressed: () async {
+                                            const ch = MethodChannel('personal_assistant/notifications');
+                                            try {
+                                              await ch.invokeMethod('openAppDetailsSettings');
+                                            } catch (_) {}
+                                          },
+                                          child: const Text('1. App Info'),
+                                        ),
+                                        FilledButton(
+                                          onPressed: () async {
+                                            const ch = MethodChannel('personal_assistant/notifications');
+                                            try {
+                                              await ch.invokeMethod('openNotificationAccessSettings');
+                                            } catch (_) {}
+                                          },
+                                          child: const Text('2. Notification Access'),
+                                        ),
+                                      ],
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          const Padding(
+                            padding: EdgeInsets.all(24),
                             child: Center(
                               child: Text(
                                 'No emails or messages yet.\nPull to refresh or tap "Voice Note" to transcribe a WhatsApp/Telegram audio.',

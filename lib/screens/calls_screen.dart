@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/voice_service.dart';
 
 class CallsScreen extends StatefulWidget {
   final ApiClient api;
@@ -53,6 +54,10 @@ class _CallsScreenState extends State<CallsScreen> {
       speech: '',
     );
     log.add('Assistant: ${first['say']}');
+    VoiceService.speak(
+      (first['say'] ?? '').toString(),
+      vault: widget.api.local.vault,
+    );
     if (!mounted) return;
 
     await showDialog<void>(
@@ -85,7 +90,10 @@ class _CallsScreenState extends State<CallsScreen> {
           ),
           actions: [
             TextButton(
-              onPressed: () => Navigator.pop(ctx),
+              onPressed: () {
+                VoiceService.stop();
+                Navigator.pop(ctx);
+              },
               child: const Text('Hang Up'),
             ),
             FilledButton(
@@ -100,6 +108,10 @@ class _CallsScreenState extends State<CallsScreen> {
                   speech: text,
                 );
                 log.add('Assistant: ${res['say']}');
+                VoiceService.speak(
+                  (res['say'] ?? '').toString(),
+                  vault: widget.api.local.vault,
+                );
                 setLocal(() {});
               },
               child: const Text('Speak'),
