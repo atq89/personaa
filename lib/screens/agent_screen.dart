@@ -1,10 +1,12 @@
 import 'package:material_ui/material_ui.dart';
 import '../services/api_client.dart';
+import '../services/device_bridge.dart';
 
 class AgentScreen extends StatefulWidget {
   final ApiClient api;
+  final DeviceBridge? device;
 
-  const AgentScreen({super.key, required this.api});
+  const AgentScreen({super.key, required this.api, this.device});
 
   @override
   State<AgentScreen> createState() => _AgentScreenState();
@@ -16,11 +18,14 @@ class _AgentScreenState extends State<AgentScreen> {
   bool _sending = false;
 
   static const _quickPrompts = [
+    'Daily briefing',
     'Summarize my emails and tell me what action to take',
+    'Summarize all my calls',
     'What appointments do I have today?',
+    'Walking & running tracks near me',
+    'Nearby places & POIs around me',
     'What is the weather today?',
     'What are today\'s prayer times?',
-    'What matches are tonight?',
     'Check my exercise reminders',
   ];
 
@@ -33,7 +38,12 @@ class _AgentScreenState extends State<AgentScreen> {
       _sending = true;
     });
     try {
-      final reply = await widget.api.askAgent(trimmed);
+      final coords = await widget.device?.getCurrentCoordinates();
+      final reply = await widget.api.askAgent(
+        trimmed,
+        lat: coords?.lat,
+        lon: coords?.lon,
+      );
       if (!mounted) return;
       setState(() {
         _history.add({'role': 'assistant', 'text': reply});

@@ -14,6 +14,9 @@ class AssistantProfile {
   final String kokoroVoice;
   final bool autoReplyEmails;
   final bool autoReplyMessages;
+  final bool appLockEnabled;
+  final bool piiMaskingEnabled;
+  final String assistantStyle;
 
   const AssistantProfile({
     required this.name,
@@ -31,6 +34,9 @@ class AssistantProfile {
     this.kokoroVoice = 'af_heart',
     this.autoReplyEmails = false,
     this.autoReplyMessages = false,
+    this.appLockEnabled = true,
+    this.piiMaskingEnabled = true,
+    this.assistantStyle = 'mate',
   });
 
   factory AssistantProfile.fromJson(Map<String, dynamic> json) => AssistantProfile(
@@ -49,6 +55,9 @@ class AssistantProfile {
         kokoroVoice: (json['kokoro_voice'] ?? 'af_heart') as String,
         autoReplyEmails: (json['auto_reply_emails'] ?? 0) == 1,
         autoReplyMessages: (json['auto_reply_messages'] ?? 0) == 1,
+        appLockEnabled: (json['app_lock_enabled'] ?? 1) == 1,
+        piiMaskingEnabled: (json['pii_masking_enabled'] ?? 1) == 1,
+        assistantStyle: (json['assistant_style'] ?? 'mate') as String,
       );
 
   Map<String, dynamic> toJson() => {
@@ -180,6 +189,8 @@ class LifeGoal {
   final String reminderHhmm;
   final String lastTip;
   final String status;
+  final String priority;
+  final String horizon;
 
   const LifeGoal({
     required this.id,
@@ -190,6 +201,8 @@ class LifeGoal {
     required this.reminderHhmm,
     required this.lastTip,
     required this.status,
+    this.priority = 'serious',
+    this.horizon = 'lifetime',
   });
 
   factory LifeGoal.fromJson(Map<String, dynamic> json) => LifeGoal(
@@ -201,5 +214,7 @@ class LifeGoal {
         reminderHhmm: (json['reminder_hhmm'] ?? '09:00') as String,
         lastTip: (json['last_tip'] ?? '') as String,
         status: (json['status'] ?? 'active') as String,
+        priority: (json['priority'] ?? 'serious') as String,
+        horizon: (json['horizon'] ?? 'lifetime') as String,
       );
 }

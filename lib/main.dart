@@ -1,3 +1,5 @@
+import 'package:flutter/services.dart';
+import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 import 'screens/agent_screen.dart';
 import 'screens/calls_screen.dart';
@@ -44,10 +46,14 @@ class AssistantShell extends StatefulWidget {
   State<AssistantShell> createState() => _AssistantShellState();
 }
 
-class _AssistantShellState extends State<AssistantShell> {
+class _AssistantShellState extends State<AssistantShell>
+    with WidgetsBindingObserver {
   int _index = 0;
   bool _ready = false;
   bool _needsSetup = false;
+  bool _locked = false;
+  bool _appLockEnabled = true;
+  final LocalAuthentication _auth = LocalAuthentication();
   final ApiClient _api = ApiClient();
   final DeviceBridge _device = DeviceBridge();
   late final AutoSyncService _sync = AutoSyncService(api: _api, device: _device);
@@ -55,26 +61,64 @@ class _AssistantShellState extends State<AssistantShell> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _bootstrap();
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _sync.stop();
     super.dispose();
   }
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused && _appLockEnabled && !_needsSetup) {
+      if (mounted) setState(() => _locked = true);
+    } else if (state == AppLifecycleState.resumed && _locked) {
+      _unlock();
+    }
+  }
+
+  Future<void> _unlock() async {
+    try {
+      final supported = await _auth.isDeviceSupported();
+      if (!supported) {
+        if (mounted) setState(() => _locked = false);
+        return;
+      }
+      final ok = await _auth.authenticate(
+        localizedReason: 'Unlock Personaa to view your messages, calls, and devices',
+        options: const AuthenticationOptions(biometricOnly: false, stickyAuth: true),
+      );
+      if (ok && mounted) {
+        setState(() => _locked = false);
+      }
+    } on MissingPluginException {
+      if (mounted) setState(() => _locked = false);
+    } on PlatformException {
+      // User cancelled or auth unavailable; keep locked so user can retry.
+    }
+  }
+
   Future<void> _bootstrap() async {
     await _api.loadSavedSettings();
+    await _device.requestMissingPermissions();
     try {
       final profile = await _api.fetchProfile();
       if (!mounted) return;
+      _appLockEnabled = profile.appLockEnabled;
       setState(() {
         _needsSetup = !profile.setupCompleted;
+        _locked = profile.setupCompleted && profile.appLockEnabled;
         _ready = true;
       });
       if (!_needsSetup) {
         _sync.start();
+        if (_locked) {
+          _unlock();
+        }
       }
     } catch (_) {
       if (!mounted) return;
@@ -95,14 +139,43 @@ class _AssistantShellState extends State<AssistantShell> {
         api: _api,
         device: _device,
         onFinished: () {
-          setState(() => _needsSetup = false);
+          setState(() {
+            _needsSetup = false;
+            _locked = false;
+          });
           _sync.start();
         },
       );
     }
+    if (_locked) {
+      return Scaffold(
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.all(24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const PersonaaLogo(size: 56),
+                const SizedBox(height: 16),
+                const Text(
+                  'Personaa is locked.\nBackground call & message sync remains active.',
+                  textAlign: TextAlign.center,
+                ),
+                const SizedBox(height: 20),
+                FilledButton.icon(
+                  onPressed: _unlock,
+                  icon: const Icon(Icons.lock_open),
+                  label: const Text('Unlock with Biometrics / PIN'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
 
     final pages = [
-      AgentScreen(api: _api),
+      AgentScreen(api: _api, device: _device),
       InboxScreen(api: _api, device: _device),
       CallsScreen(api: _api),
       GoalsScreen(api: _api),

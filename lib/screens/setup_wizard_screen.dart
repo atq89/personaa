@@ -24,6 +24,15 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   int _step = 0;
   bool _saving = false;
   String? _geminiTestMsg;
+  String? _serverTestMsg;
+  Map<String, bool> _permStatus = {
+    'Contacts': false,
+    'Calendar': false,
+    'Phone': false,
+    'Location': false,
+    'Notifications': false,
+    'Nearby': false,
+  };
 
   final _backendCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
@@ -40,11 +49,27 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   final _sleepStartCtrl = TextEditingController(text: '23:00');
   final _sleepEndCtrl = TextEditingController(text: '07:00');
   bool _autoAnswer = true;
+  String _assistantStyle = 'mate';
 
   @override
   void initState() {
     super.initState();
     _backendCtrl.text = widget.api.baseUrl;
+    _checkAndPromptPermissions();
+  }
+
+  Future<void> _checkAndPromptPermissions() async {
+    final status = await widget.device.requestMissingPermissions();
+    if (!mounted) return;
+    setState(() => _permStatus = status);
+  }
+
+  Future<void> _testServer() async {
+    await widget.api.saveConnectionSettings(_backendCtrl.text);
+    setState(() => _serverTestMsg = 'Checking server...');
+    final res = await widget.api.testBackendConnection();
+    if (!mounted) return;
+    setState(() => _serverTestMsg = (res['detail'] ?? 'Done').toString());
   }
 
   Future<void> _openUrl(String url) async {
@@ -80,6 +105,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         'sleep_start': _sleepStartCtrl.text.trim(),
         'sleep_end': _sleepEndCtrl.text.trim(),
         'auto_answer_calls': _autoAnswer ? 1 : 0,
+        'assistant_style': _assistantStyle,
         'setup_completed': 1,
       };
       if (_geminiCtrl.text.trim().isNotEmpty) {
@@ -99,10 +125,15 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       widget.onFinished();
     } catch (e) {
       if (!mounted) return;
+      await widget.api.saveLocalGeminiKey(_geminiCtrl.text);
+      if (!mounted) return;
       setState(() => _saving = false);
       ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Could not save to server: $e')),
+        SnackBar(
+          content: Text('Saved locally. Start run_backend.bat on PC to sync ($e).'),
+        ),
       );
+      widget.onFinished();
     }
   }
 
@@ -132,17 +163,47 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         },
         steps: [
           Step(
-            title: const Text('Server & Your Profile'),
+            title: const Text('Privacy, Permissions & Profile'),
             isActive: _step >= 0,
             content: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                TextField(
-                  controller: _backendCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Backend Server URL',
-                    helperText: 'Emulator: http://10.0.2.2:8000 | Phone: http://<PC-IP>:8000',
+                Card(
+                  color: Theme.of(context).colorScheme.surfaceContainerHighest,
+                  child: const Padding(
+                    padding: EdgeInsets.all(10),
+                    child: Text(
+                      'Privacy Disclosure: Personaa uses Contacts, Calendar, Phone, '
+                      'Location, Notifications, and Nearby Devices solely to identify callers, '
+                      'schedule appointments outside sleeping hours, find nearby tracks/places, '
+                      'and summarize messages. All records are AES-256-GCM encrypted on your '
+                      'device, and personal identifiers are masked before AI requests.',
+                      style: TextStyle(fontSize: 12),
+                    ),
                   ),
                 ),
+                const SizedBox(height: 8),
+                Wrap(
+                  spacing: 6,
+                  runSpacing: 4,
+                  children: _permStatus.entries
+                      .map(
+                        (e) => Chip(
+                          avatar: Icon(
+                            e.value ? Icons.check_circle : Icons.warning_amber,
+                            size: 16,
+                          ),
+                          label: Text('${e.key}: ${e.value ? "Granted" : "Missing"}'),
+                        ),
+                      )
+                      .toList(),
+                ),
+                const SizedBox(height: 6),
+                OutlinedButton(
+                  onPressed: _checkAndPromptPermissions,
+                  child: const Text('Grant Missing Permissions'),
+                ),
+                const SizedBox(height: 8),
                 TextField(
                   controller: _nameCtrl,
                   decoration: const InputDecoration(labelText: 'Your Name'),
@@ -171,6 +232,21 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                       ),
                     ),
                   ],
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: _assistantStyle,
+                  decoration: const InputDecoration(
+                    labelText: 'Assistant Style',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'mate', child: Text('Friendly Mate')),
+                    DropdownMenuItem(value: 'coach', child: Text('Strict Coach')),
+                    DropdownMenuItem(value: 'executive', child: Text('Executive Secretary')),
+                    DropdownMenuItem(value: 'calm', child: Text('Calm Mentor')),
+                  ],
+                  onChanged: (v) => setState(() => _assistantStyle = v ?? 'mate'),
                 ),
               ],
             ),
@@ -217,14 +293,14 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
           ),
           Step(
-            title: const Text('AI Call Answering (Twilio - Optional)'),
+            title: const Text('Cloud Call Forwarding (Optional)'),
             isActive: _step >= 2,
             content: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'To let your assistant answer missed/declined calls on iOS & Android, '
-                  'create a free Twilio trial account and forward unanswered calls to your Twilio number.',
+                  'Personaa works standalone on your phone for free! '
+                  'Only fill this step if you want Twilio cloud call forwarding on iPhone.',
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
@@ -233,6 +309,24 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   label: const Text('Create Twilio Account'),
                 ),
                 const SizedBox(height: 8),
+                TextField(
+                  controller: _backendCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'Optional Cloud Server URL (leave blank for standalone)',
+                  ),
+                ),
+                const SizedBox(height: 6),
+                Row(
+                  children: [
+                    OutlinedButton(
+                      onPressed: _testServer,
+                      child: const Text('Test Server'),
+                    ),
+                    const SizedBox(width: 10),
+                    if (_serverTestMsg != null)
+                      Expanded(child: Text(_serverTestMsg!)),
+                  ],
+                ),
                 TextField(
                   controller: _twilioSidCtrl,
                   decoration: const InputDecoration(labelText: 'Twilio Account SID'),

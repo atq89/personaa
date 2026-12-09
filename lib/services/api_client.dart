@@ -1,21 +1,26 @@
 import 'dart:convert';
+import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
+import 'local_engine.dart';
 
 class ApiClient {
   String baseUrl;
   String apiToken;
+  final LocalEngine local = LocalEngine();
 
   ApiClient({
-    this.baseUrl = 'http://10.0.2.2:8000',
+    this.baseUrl = '',
     this.apiToken = '',
   });
 
+  bool get isStandalone => baseUrl.trim().isEmpty;
+
   Future<void> loadSavedSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    baseUrl = prefs.getString('backend_url') ?? baseUrl;
-    apiToken = prefs.getString('api_token') ?? apiToken;
+    baseUrl = prefs.getString('backend_url') ?? '';
+    apiToken = prefs.getString('api_token') ?? '';
   }
 
   Future<void> saveConnectionSettings(String url, {String token = ''}) async {
@@ -26,18 +31,61 @@ class ApiClient {
     await prefs.setString('api_token', apiToken);
   }
 
-  Future<Map<String, dynamic>> testGeminiKey(String key) async {
-    final res = await http
-        .post(
-          Uri.parse('$baseUrl/setup/test-gemini'),
-          headers: _headers,
-          body: jsonEncode({'gemini_api_key': key.trim()}),
-        )
-        .timeout(const Duration(seconds: 15));
-    if (res.statusCode != 200) {
-      return {'ok': false, 'detail': 'Server returned ${res.statusCode}'};
+  Future<void> saveLocalGeminiKey(String key) async {
+    await local.vault.writeSecret('gemini_api_key', key.trim());
+  }
+
+  Future<Map<String, dynamic>> testBackendConnection() async {
+    if (isStandalone) {
+      return {'ok': true, 'detail': 'Running standalone on phone (no server needed).'};
     }
-    return jsonDecode(res.body) as Map<String, dynamic>;
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/health'), headers: _headers)
+          .timeout(const Duration(seconds: 6));
+      if (res.statusCode == 200) {
+        return {'ok': true, 'detail': 'Connected to cloud backend!'};
+      }
+      return {'ok': false, 'detail': 'Server returned HTTP ${res.statusCode}'};
+    } catch (e) {
+      return {'ok': false, 'detail': 'Cannot reach $baseUrl ($e)'};
+    }
+  }
+
+  Future<Map<String, dynamic>> testGeminiKey(String key) async {
+    final trimmed = key.trim();
+    if (trimmed.isEmpty) {
+      return {'ok': false, 'detail': 'Please paste your Gemini API key first.'};
+    }
+    try {
+      final directRes = await http
+          .post(
+            Uri.parse(
+              'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=$trimmed',
+            ),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'contents': [
+                {
+                  'parts': [
+                    {'text': 'Reply with OK only.'}
+                  ]
+                }
+              ],
+            }),
+          )
+          .timeout(const Duration(seconds: 12));
+      if (directRes.statusCode == 200) {
+        await saveLocalGeminiKey(trimmed);
+        return {'ok': true, 'detail': 'Gemini API key verified!'};
+      }
+      final body = jsonDecode(directRes.body) as Map<String, dynamic>;
+      final errMsg = (body['error'] as Map<String, dynamic>?)?['message'] ??
+          'HTTP ${directRes.statusCode}';
+      return {'ok': false, 'detail': 'Gemini rejected key: $errMsg'};
+    } catch (e) {
+      return {'ok': false, 'detail': 'Network error testing Gemini: $e'};
+    }
   }
 
   Map<String, String> get _headers => {
@@ -46,6 +94,7 @@ class ApiClient {
       };
 
   Future<AssistantProfile> fetchProfile() async {
+    if (isStandalone) return local.fetchProfile();
     final res = await http
         .get(Uri.parse('$baseUrl/profile'), headers: _headers)
         .timeout(const Duration(seconds: 12));
@@ -56,6 +105,8 @@ class ApiClient {
   }
 
   Future<AssistantProfile> updateProfile(Map<String, dynamic> fields) async {
+    if (isStandalone) return local.updateProfile(fields);
+    await local.updateProfile(fields);
     final res = await http
         .put(
           Uri.parse('$baseUrl/profile'),
@@ -70,6 +121,7 @@ class ApiClient {
   }
 
   Future<List<AssistantMessage>> fetchMessages() async {
+    if (isStandalone) return local.fetchMessages();
     final res = await http
         .get(Uri.parse('$baseUrl/messages'), headers: _headers)
         .timeout(const Duration(seconds: 12));
@@ -90,6 +142,16 @@ class ApiClient {
     required String body,
     String externalId = '',
   }) async {
+    if (isStandalone) {
+      return local.ingestMessage(
+        channel: channel,
+        senderName: senderName,
+        senderAddress: senderAddress,
+        subject: subject,
+        body: body,
+        externalId: externalId,
+      );
+    }
     final res = await http
         .post(
           Uri.parse('$baseUrl/messages/ingest'),
@@ -110,7 +172,43 @@ class ApiClient {
     return AssistantMessage.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
 
+  Future<AssistantMessage> ingestVoiceMessage({
+    required String channel,
+    required String senderName,
+    required String senderAddress,
+    required Uint8List audioBytes,
+    String mimeType = 'audio/ogg',
+  }) async {
+    if (isStandalone) {
+      return local.ingestVoiceMessage(
+        channel: channel,
+        senderName: senderName,
+        senderAddress: senderAddress,
+        audioBytes: audioBytes,
+        mimeType: mimeType,
+      );
+    }
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/messages/ingest-voice'),
+          headers: _headers,
+          body: jsonEncode({
+            'channel': channel,
+            'sender_name': senderName,
+            'sender_address': senderAddress,
+            'audio_base64': base64Encode(audioBytes),
+            'mime_type': mimeType,
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (res.statusCode != 200) {
+      throw Exception('Failed to transcribe voice message (${res.statusCode})');
+    }
+    return AssistantMessage.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+  }
+
   Future<void> sendReply(int messageId, String replyText) async {
+    if (isStandalone) return local.sendReply(messageId, replyText);
     final res = await http
         .post(
           Uri.parse('$baseUrl/messages/$messageId/send'),
@@ -124,6 +222,7 @@ class ApiClient {
   }
 
   Future<List<CallLogEntry>> fetchCalls() async {
+    if (isStandalone) return local.fetchCalls();
     final res = await http
         .get(Uri.parse('$baseUrl/calls'), headers: _headers)
         .timeout(const Duration(seconds: 12));
@@ -137,6 +236,7 @@ class ApiClient {
   }
 
   Future<List<AppointmentEntry>> fetchAppointments() async {
+    if (isStandalone) return local.fetchAppointments();
     final res = await http
         .get(Uri.parse('$baseUrl/appointments'), headers: _headers)
         .timeout(const Duration(seconds: 12));
@@ -149,7 +249,17 @@ class ApiClient {
         .toList();
   }
 
-  Future<String> askAgent(String query) async {
+  Future<String> buildDailyBriefing({double? lat, double? lon}) async {
+    if (isStandalone) return local.buildDailyBriefing(lat: lat, lon: lon);
+    return askAgent(
+      'Give me my daily briefing: unread emails/messages, calls, appointments, weather, prayer times, and top life goal tip.',
+      lat: lat,
+      lon: lon,
+    );
+  }
+
+  Future<String> askAgent(String query, {double? lat, double? lon}) async {
+    if (isStandalone) return local.askAgent(query, lat: lat, lon: lon);
     final res = await http
         .post(
           Uri.parse('$baseUrl/agent/ask'),
@@ -165,6 +275,7 @@ class ApiClient {
   }
 
   Future<List<LifeGoal>> fetchGoals() async {
+    if (isStandalone) return local.fetchGoals();
     final res = await http
         .get(Uri.parse('$baseUrl/goals'), headers: _headers)
         .timeout(const Duration(seconds: 12));
@@ -180,7 +291,19 @@ class ApiClient {
     required String category,
     required String targetDate,
     required String reminderHhmm,
+    String priority = 'serious',
+    String horizon = 'lifetime',
   }) async {
+    if (isStandalone) {
+      return local.createGoal(
+        title: title,
+        category: category,
+        targetDate: targetDate,
+        reminderHhmm: reminderHhmm,
+        priority: priority,
+        horizon: horizon,
+      );
+    }
     final res = await http
         .post(
           Uri.parse('$baseUrl/goals'),
@@ -190,6 +313,8 @@ class ApiClient {
             'category': category,
             'target_date': targetDate,
             'reminder_hhmm': reminderHhmm,
+            'priority': priority,
+            'horizon': horizon,
           }),
         )
         .timeout(const Duration(seconds: 25));
@@ -200,6 +325,7 @@ class ApiClient {
   }
 
   Future<LifeGoal> coachGoal(int goalId) async {
+    if (isStandalone) return local.coachGoal(goalId);
     final res = await http
         .post(Uri.parse('$baseUrl/goals/$goalId/coach'), headers: _headers)
         .timeout(const Duration(seconds: 25));
@@ -210,6 +336,7 @@ class ApiClient {
   }
 
   Future<LifeGoal> updateGoalProgress(int goalId, int progressPct) async {
+    if (isStandalone) return local.updateGoalProgress(goalId, progressPct);
     final res = await http
         .patch(
           Uri.parse('$baseUrl/goals/$goalId'),
@@ -224,6 +351,7 @@ class ApiClient {
   }
 
   Future<void> deleteGoal(int goalId) async {
+    if (isStandalone) return local.deleteGoal(goalId);
     final res = await http
         .delete(Uri.parse('$baseUrl/goals/$goalId'), headers: _headers)
         .timeout(const Duration(seconds: 12));
@@ -233,6 +361,7 @@ class ApiClient {
   }
 
   Future<int> syncCalendarEvents(List<Map<String, String>> events) async {
+    if (isStandalone) return local.syncCalendarEvents(events);
     if (events.isEmpty) return 0;
     final res = await http
         .post(
@@ -247,6 +376,7 @@ class ApiClient {
   }
 
   Future<int> syncGmail(String accessToken) async {
+    if (isStandalone) return local.syncGmail(accessToken);
     final res = await http
         .post(
           Uri.parse('$baseUrl/sync/gmail'),
@@ -260,10 +390,11 @@ class ApiClient {
   }
 
   Future<List<Map<String, String>>> fetchKokoroVoices() async {
+    if (isStandalone) return LocalEngine.kokoroVoices;
     final res = await http
         .get(Uri.parse('$baseUrl/voices/kokoro'), headers: _headers)
         .timeout(const Duration(seconds: 12));
-    if (res.statusCode != 200) return [];
+    if (res.statusCode != 200) return LocalEngine.kokoroVoices;
     final list = jsonDecode(res.body) as List<dynamic>;
     return list
         .map((e) => {
@@ -278,6 +409,13 @@ class ApiClient {
     required String callerNumber,
     required String speech,
   }) async {
+    if (isStandalone) {
+      return local.freeCallTurn(
+        callSid: callSid,
+        callerNumber: callerNumber,
+        speech: speech,
+      );
+    }
     final res = await http
         .post(
           Uri.parse('$baseUrl/calls/free-turn'),

@@ -1,5 +1,9 @@
+import 'dart:convert';
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
 import '../services/device_bridge.dart';
 import 'setup_wizard_screen.dart';
@@ -24,16 +28,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _countryCtrl = TextEditingController(text: 'Saudi Arabia');
   final _backendCtrl = TextEditingController();
   final _geminiCtrl = TextEditingController();
+  final _haUrlCtrl = TextEditingController();
+  final _haTokenCtrl = TextEditingController();
   final _twilioSidCtrl = TextEditingController();
   final _twilioTokenCtrl = TextEditingController();
   final _twilioNumCtrl = TextEditingController();
   bool _autoAnswer = true;
   bool _autoReplyEmails = false;
   bool _autoReplyMessages = false;
+  bool _appLockEnabled = true;
+  bool _piiMaskingEnabled = true;
   bool _geminiSet = false;
   bool _twilioSet = false;
   bool _loading = true;
   String _kokoroVoice = 'af_heart';
+  String _assistantStyle = 'mate';
   List<Map<String, String>> _kokoroVoices = [];
 
   @override
@@ -45,6 +54,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
   Future<void> _load() async {
     try {
+      final prefs = await SharedPreferences.getInstance();
+      _haUrlCtrl.text = prefs.getString('home_assistant_url') ?? '';
       final p = await widget.api.fetchProfile();
       final voices = await widget.api.fetchKokoroVoices();
       if (!mounted) return;
@@ -60,6 +71,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _autoAnswer = p.autoAnswerCalls;
         _autoReplyEmails = p.autoReplyEmails;
         _autoReplyMessages = p.autoReplyMessages;
+        _appLockEnabled = p.appLockEnabled;
+        _piiMaskingEnabled = p.piiMaskingEnabled;
+        _assistantStyle = p.assistantStyle;
         _geminiSet = p.geminiApiKeySet;
         _twilioSet = p.twilioConfigured;
         _kokoroVoice = p.kokoroVoice;
@@ -85,8 +99,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'auto_answer_calls': _autoAnswer ? 1 : 0,
       'auto_reply_emails': _autoReplyEmails ? 1 : 0,
       'auto_reply_messages': _autoReplyMessages ? 1 : 0,
+      'app_lock_enabled': _appLockEnabled ? 1 : 0,
+      'pii_masking_enabled': _piiMaskingEnabled ? 1 : 0,
+      'assistant_style': _assistantStyle,
       'kokoro_voice': _kokoroVoice,
+      'home_assistant_url': _haUrlCtrl.text.trim(),
     };
+    if (_haTokenCtrl.text.trim().isNotEmpty) {
+      payload['home_assistant_token'] = _haTokenCtrl.text.trim();
+    }
     if (_geminiCtrl.text.trim().isNotEmpty) {
       payload['gemini_api_key'] = _geminiCtrl.text.trim();
     }
@@ -115,6 +136,116 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SnackBar(content: Text('Save failed: $e')),
       );
     }
+  }
+
+  Future<String?> _askPassphrase(String title) async {
+    final ctrl = TextEditingController();
+    return showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: TextField(
+          controller: ctrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Backup Passphrase (min 6 chars)',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, ctrl.text),
+            child: const Text('Continue'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _exportBackup() async {
+    final pass = await _askPassphrase('Encrypt Backup for Drive / iCloud');
+    if (pass == null || pass.length < 6 || !mounted) return;
+    try {
+      final raw = await widget.api.local.exportEncryptedBackup(pass);
+      final bytes = Uint8List.fromList(utf8.encode(raw));
+      final savedPath = await FilePicker.platform.saveFile(
+        dialogTitle: 'Save Encrypted Personaa Backup',
+        fileName: 'personaa_backup.personaa',
+        bytes: bytes,
+      );
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(savedPath != null
+              ? 'Encrypted backup saved!'
+              : 'Backup cancelled.'),
+        ),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Backup error: $e')),
+      );
+    }
+  }
+
+  Future<void> _restoreBackup() async {
+    final res = await FilePicker.platform.pickFiles(
+      type: FileType.any,
+      withData: true,
+    );
+    if (res == null || res.files.isEmpty || !mounted) return;
+    final f = res.files.first;
+    final bytes = f.bytes ??
+        (f.path != null ? await File(f.path!).readAsBytes() : null);
+    if (bytes == null || !mounted) return;
+    final pass = await _askPassphrase('Enter Backup Passphrase');
+    if (pass == null || !mounted) return;
+    try {
+      await widget.api.local.importEncryptedBackup(pass, utf8.decode(bytes));
+      await _load();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Backup restored on this device!')),
+      );
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Restore failed (wrong passphrase?): $e')),
+      );
+    }
+  }
+
+  Future<void> _showLifestyleMemory() async {
+    final mem = await widget.api.local.getLifestyleMemory();
+    if (!mounted) return;
+    final prefHours = (mem['preferred_hours'] as List).join(', ');
+    final contacts = (mem['frequent_contacts'] as Map)
+        .entries
+        .map((e) => '${e.key} (${e.value})')
+        .take(8)
+        .join(', ');
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Learned Lifestyle Memory'),
+        content: Text(
+          'Preferred hours: ${prefHours.isEmpty ? 'Learning...' : prefHours}\n\n'
+          'Frequent contacts: ${contacts.isEmpty ? 'Learning...' : contacts}\n\n'
+          'Recent signals: ${(mem['recent_signals'] as List).take(6).join(' • ')}',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
   }
 
   @override
@@ -195,9 +326,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
           title: const Text('Auto-Respond to Messages'),
           subtitle: const Text('Off = Pop-up approval prompt before sending'),
         ),
+        SwitchListTile(
+          value: _appLockEnabled,
+          onChanged: (v) => setState(() => _appLockEnabled = v),
+          title: const Text('Biometric / PIN App Lock'),
+          subtitle: const Text('Locks UI while background sync stays active'),
+        ),
+        SwitchListTile(
+          value: _piiMaskingEnabled,
+          onChanged: (v) => setState(() => _piiMaskingEnabled = v),
+          title: const Text('Mask Personal Info Before AI'),
+          subtitle: const Text('Redacts emails, phones, IDs & names before AI calls'),
+        ),
         TextField(controller: _cityCtrl, decoration: const InputDecoration(labelText: 'City (Weather & Prayer)')),
         TextField(controller: _countryCtrl, decoration: const InputDecoration(labelText: 'Country')),
-        TextField(controller: _backendCtrl, decoration: const InputDecoration(labelText: 'Backend URL')),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          initialValue: _assistantStyle,
+          decoration: const InputDecoration(
+            labelText: 'Assistant Style / Personality',
+            border: OutlineInputBorder(),
+          ),
+          items: const [
+            DropdownMenuItem(value: 'mate', child: Text('Friendly Mate (Warm Buddy)')),
+            DropdownMenuItem(value: 'coach', child: Text('Strict Coach (Accountability)')),
+            DropdownMenuItem(value: 'executive', child: Text('Executive Secretary (Formal)')),
+            DropdownMenuItem(value: 'calm', child: Text('Calm Mentor (Mindful)')),
+          ],
+          onChanged: (v) => setState(() => _assistantStyle = v ?? 'mate'),
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _backendCtrl,
+          decoration: const InputDecoration(
+            labelText: 'Optional Cloud Server URL (blank = Standalone)',
+          ),
+        ),
         if (_kokoroVoices.isNotEmpty) ...[
           const SizedBox(height: 12),
           DropdownButtonFormField<String>(
@@ -240,6 +404,21 @@ class _SettingsScreenState extends State<SettingsScreen> {
           controller: _twilioNumCtrl,
           decoration: const InputDecoration(labelText: 'Twilio Phone Number (optional)'),
         ),
+        const Divider(height: 24),
+        TextField(
+          controller: _haUrlCtrl,
+          decoration: const InputDecoration(
+            labelText: 'Smart Home Hub URL (Home Assistant, optional)',
+            helperText: 'Connects TV, AC, Fridge, Air Purifier, Locks & Cars',
+          ),
+        ),
+        TextField(
+          controller: _haTokenCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Home Assistant Token (optional)',
+          ),
+        ),
         const SizedBox(height: 16),
         FilledButton(onPressed: _save, child: const Text('Save Settings')),
         const SizedBox(height: 8),
@@ -271,6 +450,24 @@ class _SettingsScreenState extends State<SettingsScreen> {
             }
           },
           child: const Text('Enable WhatsApp / SMS / Teams Reader (Android)'),
+        ),
+        const Divider(height: 24),
+        OutlinedButton.icon(
+          onPressed: _showLifestyleMemory,
+          icon: const Icon(Icons.psychology),
+          label: const Text('View Learned Lifestyle Memory'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: _exportBackup,
+          icon: const Icon(Icons.cloud_upload),
+          label: const Text('Export Encrypted Backup (Google Drive / iCloud)'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: _restoreBackup,
+          icon: const Icon(Icons.cloud_download),
+          label: const Text('Restore Encrypted Backup'),
         ),
       ],
     );

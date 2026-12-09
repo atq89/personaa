@@ -15,6 +15,7 @@ class _GoalsScreenState extends State<GoalsScreen> {
   List<LifeGoal> _goals = [];
   bool _loading = true;
   String? _error;
+  String _horizonFilter = 'all';
 
   @override
   void initState() {
@@ -48,12 +49,14 @@ class _GoalsScreenState extends State<GoalsScreen> {
     final targetCtrl = TextEditingController();
     final reminderCtrl = TextEditingController(text: '09:00');
     String category = 'health';
+    String priority = 'serious';
+    String horizon = 'lifetime';
 
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
         builder: (ctx, setLocal) => AlertDialog(
-          title: const Text('New Life Goal'),
+          title: const Text('New Goal'),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -64,6 +67,22 @@ class _GoalsScreenState extends State<GoalsScreen> {
                     labelText: 'Goal (e.g. Run 5km, Read 12 books)',
                     border: OutlineInputBorder(),
                   ),
+                ),
+                const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: horizon,
+                  decoration: const InputDecoration(
+                    labelText: 'Goal Timeline',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'daily', child: Text('Daily Timeline')),
+                    DropdownMenuItem(value: 'weekly', child: Text('Weekly Timeline')),
+                    DropdownMenuItem(value: 'monthly', child: Text('Monthly Timeline')),
+                    DropdownMenuItem(value: 'yearly', child: Text('Yearly Timeline')),
+                    DropdownMenuItem(value: 'lifetime', child: Text('Life Goal (Long-Term)')),
+                  ],
+                  onChanged: (v) => setLocal(() => horizon = v ?? 'lifetime'),
                 ),
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
@@ -81,6 +100,21 @@ class _GoalsScreenState extends State<GoalsScreen> {
                   onChanged: (v) => setLocal(() => category = v ?? 'personal'),
                 ),
                 const SizedBox(height: 12),
+                DropdownButtonFormField<String>(
+                  initialValue: priority,
+                  decoration: const InputDecoration(
+                    labelText: 'Goal Level / Priority',
+                    border: OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'critical', child: Text('Critical (Must Do)')),
+                    DropdownMenuItem(value: 'serious', child: Text('Serious (High Focus)')),
+                    DropdownMenuItem(value: 'good_to_do', child: Text('Good to Do')),
+                    DropdownMenuItem(value: 'fun', child: Text('Fun & Joy')),
+                  ],
+                  onChanged: (v) => setLocal(() => priority = v ?? 'serious'),
+                ),
+                const SizedBox(height: 12),
                 TextField(
                   controller: reminderCtrl,
                   decoration: const InputDecoration(
@@ -91,8 +125,22 @@ class _GoalsScreenState extends State<GoalsScreen> {
                 const SizedBox(height: 12),
                 TextField(
                   controller: targetCtrl,
+                  readOnly: true,
+                  onTap: () async {
+                    final now = DateTime.now();
+                    final picked = await showDatePicker(
+                      context: ctx,
+                      initialDate: now.add(const Duration(days: 7)),
+                      firstDate: now,
+                      lastDate: DateTime(now.year + 20),
+                    );
+                    if (picked != null) {
+                      targetCtrl.text = picked.toIso8601String().substring(0, 10);
+                    }
+                  },
                   decoration: const InputDecoration(
-                    labelText: 'Target Date (optional, YYYY-MM-DD)',
+                    labelText: 'Target Date (tap to pick)',
+                    suffixIcon: Icon(Icons.calendar_today),
                     border: OutlineInputBorder(),
                   ),
                 ),
@@ -119,8 +167,33 @@ class _GoalsScreenState extends State<GoalsScreen> {
       category: category,
       targetDate: targetCtrl.text.trim(),
       reminderHhmm: reminderCtrl.text.trim(),
+      priority: priority,
+      horizon: horizon,
     );
     await _load();
+  }
+
+  String _dueLabel(LifeGoal g) {
+    final base = g.horizon == 'lifetime' ? 'Life Goal' : '${g.horizon.toUpperCase()} Timeline';
+    if (g.targetDate.isEmpty) return base;
+    final dt = DateTime.tryParse(g.targetDate);
+    if (dt == null) return '$base • Due ${g.targetDate}';
+    final days = dt.difference(DateTime.now()).inDays;
+    final countdown = days < 0 ? 'Overdue ${-days}d' : '${days}d left';
+    return '$base • ${g.targetDate} ($countdown)';
+  }
+
+  Color _priorityColor(String priority) {
+    switch (priority) {
+      case 'critical':
+        return const Color(0xFFFFCDD2);
+      case 'serious':
+        return const Color(0xFFFFE0B2);
+      case 'fun':
+        return const Color(0xFFC8E6C9);
+      default:
+        return const Color(0xFFBBDEFB);
+    }
   }
 
   IconData _categoryIcon(String category) {
@@ -139,41 +212,74 @@ class _GoalsScreenState extends State<GoalsScreen> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
+    final filtered = _horizonFilter == 'all'
+        ? _goals
+        : _goals.where((g) => g.horizon == _horizonFilter).toList();
     return Scaffold(
-      body: _loading
-          ? const Center(child: CircularProgressIndicator())
-          : _error != null
-              ? Center(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Text(_error!, textAlign: TextAlign.center),
-                      const SizedBox(height: 12),
-                      ElevatedButton(onPressed: _load, child: const Text('Retry')),
-                    ],
+      body: Column(
+        children: [
+          SizedBox(
+            height: 48,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+              children: [
+                for (final entry in const [
+                  ('all', 'All'),
+                  ('daily', 'Daily'),
+                  ('weekly', 'Weekly'),
+                  ('monthly', 'Monthly'),
+                  ('yearly', 'Yearly'),
+                  ('lifetime', 'Life Goals'),
+                ])
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ChoiceChip(
+                      label: Text(entry.$2),
+                      selected: _horizonFilter == entry.$1,
+                      onSelected: (_) =>
+                          setState(() => _horizonFilter = entry.$1),
+                    ),
                   ),
-                )
-              : RefreshIndicator(
-                  onRefresh: _load,
-                  child: _goals.isEmpty
-                      ? ListView(
-                          children: const [
-                            Padding(
-                              padding: EdgeInsets.all(32),
-                              child: Center(
-                                child: Text(
-                                  'No life goals yet.\nTap + to set a goal and get smart daily tips & reminders.',
-                                  textAlign: TextAlign.center,
-                                ),
-                              ),
-                            ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: _loading
+                ? const Center(child: CircularProgressIndicator())
+                : _error != null
+                    ? Center(
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Text(_error!, textAlign: TextAlign.center),
+                            const SizedBox(height: 12),
+                            ElevatedButton(
+                                onPressed: _load, child: const Text('Retry')),
                           ],
-                        )
-                      : ListView.builder(
-                          padding: const EdgeInsets.all(12),
-                          itemCount: _goals.length,
-                          itemBuilder: (ctx, i) {
-                            final g = _goals[i];
+                        ),
+                      )
+                    : RefreshIndicator(
+                        onRefresh: _load,
+                        child: filtered.isEmpty
+                            ? ListView(
+                                children: const [
+                                  Padding(
+                                    padding: EdgeInsets.all(32),
+                                    child: Center(
+                                      child: Text(
+                                        'No goals in this view yet.\nTap + to set a timeline or life goal with smart tips.',
+                                        textAlign: TextAlign.center,
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              )
+                            : ListView.builder(
+                                padding: const EdgeInsets.all(12),
+                                itemCount: filtered.length,
+                                itemBuilder: (ctx, i) {
+                                  final g = filtered[i];
                             return Card(
                               margin: const EdgeInsets.only(bottom: 12),
                               child: Padding(
@@ -192,12 +298,25 @@ class _GoalsScreenState extends State<GoalsScreen> {
                                           child: Column(
                                             crossAxisAlignment: CrossAxisAlignment.start,
                                             children: [
-                                              Text(
-                                                g.title,
-                                                style: Theme.of(context).textTheme.titleMedium,
+                                              Row(
+                                                children: [
+                                                  Expanded(
+                                                    child: Text(
+                                                      g.title,
+                                                      style: Theme.of(context).textTheme.titleMedium,
+                                                    ),
+                                                  ),
+                                                  Chip(
+                                                    backgroundColor: _priorityColor(g.priority),
+                                                    label: Text(
+                                                      g.priority.replaceAll('_', ' ').toUpperCase(),
+                                                      style: const TextStyle(fontSize: 11),
+                                                    ),
+                                                  ),
+                                                ],
                                               ),
                                               Text(
-                                                'Reminder: ${g.reminderHhmm}  •  ${g.status.toUpperCase()}',
+                                                '${_dueLabel(g)}  •  Reminder ${g.reminderHhmm}',
                                                 style: Theme.of(context).textTheme.bodySmall,
                                               ),
                                             ],
@@ -265,6 +384,9 @@ class _GoalsScreenState extends State<GoalsScreen> {
                           },
                         ),
                 ),
+          ),
+        ],
+      ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _showAddDialog,
         icon: const Icon(Icons.add),

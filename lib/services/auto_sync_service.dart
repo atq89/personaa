@@ -99,6 +99,8 @@ class AutoSyncService with WidgetsBindingObserver {
         // Non-Android platform.
       }
 
+      await api.local.maybeRefreshPeriodicGoalTips();
+
       lastSyncedAt = DateTime.now();
       final hh = lastSyncedAt!.hour.toString().padLeft(2, '0');
       final mm = lastSyncedAt!.minute.toString().padLeft(2, '0');
