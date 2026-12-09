@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 from datetime import datetime
+import base64
+import hashlib
+import hmac
 from typing import Any
 from urllib.parse import parse_qs
 
@@ -788,10 +791,35 @@ def serve_audio(filename: str) -> FileResponse:
     return FileResponse(str(target), media_type="audio/wav")
 
 
+def _verify_twilio_signature(request: Request, form: dict[str, list[str]]) -> None:
+    profile = fetch_profile()
+    auth_token = str(
+        profile.get("twilio_auth_token") or get_config().twilio_auth_token or ""
+    ).strip()
+    if not auth_token:
+        return
+    sig = request.headers.get("X-Twilio-Signature", "").strip()
+    if not sig:
+        raise HTTPException(status_code=403, detail="Missing X-Twilio-Signature.")
+    url = str(request.url)
+    pieces = [url]
+    for key in sorted(form.keys()):
+        pieces.append(key + (form[key][0] if form[key] else ""))
+    digest = hmac.new(
+        auth_token.encode("utf-8"),
+        "".join(pieces).encode("utf-8"),
+        hashlib.sha1,
+    ).digest()
+    expected = base64.b64encode(digest).decode("ascii")
+    if not hmac.compare_digest(sig, expected):
+        raise HTTPException(status_code=403, detail="Invalid X-Twilio-Signature.")
+
+
 @app.post("/twilio/voice")
 async def twilio_voice(request: Request) -> Response:
     raw = (await request.body()).decode("utf-8", errors="replace")
     form = parse_qs(raw)
+    _verify_twilio_signature(request, form)
     call_sid = (form.get("CallSid") or ["sim_call"])[0]
     caller = (form.get("From") or ["unknown"])[0]
     gather_url = str(request.url_for("twilio_gather"))
@@ -805,6 +833,7 @@ async def twilio_voice(request: Request) -> Response:
 async def twilio_gather(request: Request) -> Response:
     raw = (await request.body()).decode("utf-8", errors="replace")
     form = parse_qs(raw)
+    _verify_twilio_signature(request, form)
     call_sid = (form.get("CallSid") or ["sim_call"])[0]
     speech = (form.get("SpeechResult") or [""])[0]
     gather_url = str(request.url_for("twilio_gather"))

@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from backend import db
 from backend.gemini_client import GeminiClient, detect_language
+from backend.pii_guard import mask_pii, unmask_pii
 from backend.server import (
     AgentQuery,
     AppointmentCreate,
@@ -372,6 +373,16 @@ class PersonalAssistantTests(unittest.TestCase):
             )
         self.assertEqual(voice_msg["intent_type"], "meeting_request")
         self.assertIn("Teams meeting", voice_msg["transcript"])
+
+    def test_pii_masking_and_unmasking_roundtrip(self) -> None:
+        raw = "Email Sara at sara@example.com or +966501234567, ref 9876543210 on 2026-12-09."
+        masked, tmap = mask_pii(raw, known_names=["Sara"])
+        self.assertNotIn("sara@example.com", masked)
+        self.assertNotIn("+966501234567", masked)
+        self.assertNotIn("9876543210", masked)
+        self.assertNotIn("Sara", masked)
+        self.assertIn("2026-12-09", masked)
+        self.assertEqual(unmask_pii(masked, tmap), raw)
 
 
 if __name__ == "__main__":
