@@ -1,13 +1,15 @@
-"""Personaa PC Server: Private AI (Ollama / Falcon) + Kokoro Neural TTS + Twilio Bridge.
+"""Personaa PC Server: Private AI (Ollama / Qwen) + Kokoro Neural TTS + Full Sync & Twilio Bridge.
 
 Runs on Windows/Linux/macOS using Python's standard library (plus optional Kokoro TTS).
-Expose remotely via Cloudflare Tunnel (`cloudflared tunnel --url http://127.0.0.1:8787`)
-or Tailscale so your Android Personaa app works privately from anywhere.
+Automatically launches Cloudflare Quick Tunnel so your Android Personaa app
+connects privately from anywhere in a single window.
 """
 
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import importlib.util
 import io
@@ -16,6 +18,8 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
+import subprocess
 import threading
 import time
 from typing import Any
@@ -27,7 +31,9 @@ from xml.sax.saxutils import escape as xml_escape
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PA_PORT", "8787"))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "falcon3:7b")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
+ENABLE_TUNNEL = os.environ.get("PA_NO_TUNNEL", "") != "1"
+REMOTE_URL = ""
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 STATE_PATH = DATA_DIR / "personaa_state.json"
@@ -76,6 +82,8 @@ def _default_state() -> dict[str, Any]:
             "auto_reply_messages": 0,
             "city": "Riyadh",
             "country": "Saudi Arabia",
+            "lat": 24.7136,
+            "lon": 46.6753,
             "kokoro_voice": "af_heart",
             "twilio_phone_number": "",
             "setup_completed": 1,
@@ -91,6 +99,14 @@ def _default_state() -> dict[str, Any]:
         "calls": [],
         "appointments": [],
         "goals": [],
+        "reminders": [],
+        "lifestyle_memory": {
+            "hour_histogram": {},
+            "frequent_contacts": {},
+            "goal_categories": {},
+            "recent_signals": [],
+            "preferred_hours": [],
+        },
     }
 
 
@@ -103,7 +119,13 @@ def _load_state() -> dict[str, Any]:
     try:
         st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
         base = _default_state()
-        base.update(st)
+        for k, v in st.items():
+            if k == "profile" and isinstance(v, dict):
+                base["profile"].update(v)
+            elif k == "lifestyle_memory" and isinstance(v, dict):
+                base["lifestyle_memory"].update(v)
+            else:
+                base[k] = v
         return base
     except (json.JSONDecodeError, OSError):
         return _default_state()
@@ -134,15 +156,16 @@ def _pick_ollama_model() -> str:
     _, names = _ollama_tags()
     if OLLAMA_MODEL in names:
         return OLLAMA_MODEL
-    for n in names:
-        if "falcon" in n.lower():
-            return n
+    for prefix in ("qwen3", "qwen2.5", "qwen", "falcon"):
+        for n in names:
+            if prefix in n.lower():
+                return n
     if names:
         return names[0]
     return OLLAMA_MODEL
 
 
-def ollama_chat(prompt: str, timeout: int = 45) -> str | None:
+def ollama_chat(prompt: str, timeout: int = 55) -> str | None:
     model = _pick_ollama_model()
     payload = json.dumps({
         "model": model,
@@ -161,6 +184,8 @@ def ollama_chat(prompt: str, timeout: int = 45) -> str | None:
             data = json.loads(resp.read().decode("utf-8"))
             msg = data.get("message", {})
             text = (msg.get("content") or data.get("response") or "").strip()
+            # Strip optional <think>...</think> blocks if a reasoning model emits them
+            text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
             return text or None
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
         return None
@@ -222,8 +247,307 @@ def _norm_key(channel: str, sender: str, body: str) -> str:
     return f"{channel.strip().lower()}|{sender.strip().lower()}|{ws}"
 
 
+def _record_lifestyle_signal(
+    st: dict[str, Any],
+    contact_name: str = "",
+    preferred_hour: int | None = None,
+    goal_category: str = "",
+    topic: str = "",
+) -> None:
+    mem = st.setdefault("lifestyle_memory", _default_state()["lifestyle_memory"])
+    hours = mem.setdefault("hour_histogram", {})
+    if preferred_hour is not None:
+        hk = f"{preferred_hour:02d}:00"
+        hours[hk] = int(hours.get(hk, 0)) + 1
+    contacts = mem.setdefault("frequent_contacts", {})
+    if contact_name.strip():
+        c = contact_name.strip()
+        contacts[c] = int(contacts.get(c, 0)) + 1
+    cats = mem.setdefault("goal_categories", {})
+    if goal_category.strip():
+        cats[goal_category] = int(cats.get(goal_category, 0)) + 1
+    signals = mem.setdefault("recent_signals", [])
+    if topic:
+        signals.insert(0, topic)
+        del signals[25:]
+    sorted_hours = sorted(hours.items(), key=lambda kv: int(kv[1]), reverse=True)
+    mem["preferred_hours"] = [k for k, _ in sorted_hours[:3]]
+
+
+def _judge_goal_alignment(st: dict[str, Any], query: str) -> str:
+    goals = [g for g in st.get("goals", []) if g.get("status") != "completed"]
+    if not goals:
+        return "No active life goals set yet."
+    mem = st.get("lifestyle_memory", {})
+    pref_hours = mem.get("preferred_hours", [])
+    q_lower = query.lower()
+    notes: list[str] = []
+    for g in goals:
+        title = str(g.get("title", ""))
+        rem = str(g.get("reminder_hhmm", ""))
+        horizon = str(g.get("horizon", "lifetime"))
+        pct = g.get("progress_pct", 0)
+        if rem and rem in q_lower:
+            notes.append(f'Conflict warning: {rem} overlaps your {horizon} goal "{title}" ({pct}%).')
+        else:
+            notes.append(f'Active {horizon} goal "{title}" ({pct}%, reminder {rem}).')
+    if pref_hours:
+        notes.append(f"Learned preferred hours: {', '.join(pref_hours)}.")
+    return " ".join(notes)
+
+
+def _is_in_sleep_hours(dt: datetime, sleep_start: str, sleep_end: str) -> bool:
+    def to_mins(hhmm: str) -> int:
+        parts = hhmm.split(":")
+        return int(parts[0]) * 60 + int(parts[1]) if len(parts) == 2 else 0
+
+    s_m = to_mins(sleep_start)
+    e_m = to_mins(sleep_end)
+    cur_m = dt.hour * 60 + dt.minute
+    if s_m <= e_m:
+        return s_m <= cur_m < e_m
+    return cur_m >= s_m or cur_m < e_m
+
+
+def _find_free_slots(st: dict[str, Any]) -> list[str]:
+    prof = st.get("profile", {})
+    s_start = str(prof.get("sleep_start", "23:00"))
+    s_end = str(prof.get("sleep_end", "07:00"))
+    appts = st.get("appointments", [])
+    now = datetime.now()
+    cursor = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    day_end = cursor + timedelta(days=1)
+    slots: list[str] = []
+    while cursor < day_end:
+        slot_end = cursor + timedelta(minutes=30)
+        if cursor > now and not _is_in_sleep_hours(cursor, s_start, s_end):
+            conflict = False
+            for a in appts:
+                try:
+                    b_start = datetime.fromisoformat(str(a.get("start_iso", "")))
+                    b_end = datetime.fromisoformat(str(a.get("end_iso", "")))
+                    if cursor < b_end and slot_end > b_start:
+                        conflict = True
+                        break
+                except ValueError:
+                    continue
+            if not conflict:
+                slots.append(cursor.strftime("%Y-%m-%dT%H:%M"))
+        cursor = slot_end
+    return slots
+
+
+def _book_appointment(st: dict[str, Any], title: str, with_person: str, start_iso: str, source: str = "ai_call") -> dict[str, Any] | None:
+    try:
+        start_dt = datetime.fromisoformat(start_iso)
+    except ValueError:
+        return None
+    end_dt = start_dt + timedelta(minutes=30)
+    prof = st.get("profile", {})
+    if _is_in_sleep_hours(start_dt, str(prof.get("sleep_start", "23:00")), str(prof.get("sleep_end", "07:00"))):
+        return None
+    for a in st.get("appointments", []):
+        try:
+            b_start = datetime.fromisoformat(str(a.get("start_iso", "")))
+            b_end = datetime.fromisoformat(str(a.get("end_iso", "")))
+            if start_dt < b_end and end_dt > b_start:
+                return None
+        except ValueError:
+            continue
+    row = {
+        "id": _alloc_id(st),
+        "title": title,
+        "with_person": with_person,
+        "start_iso": start_dt.strftime("%Y-%m-%dT%H:%M"),
+        "end_iso": end_dt.strftime("%Y-%m-%dT%H:%M"),
+        "source": source,
+        "external_id": "",
+    }
+    st["appointments"].append(row)
+    _record_lifestyle_signal(st, contact_name=with_person, preferred_hour=start_dt.hour, topic="appointment")
+    return row
+
+
+def _is_addressed_to_other(to_header: str, cc_header: str, body: str, owner_name: str, owner_email: str) -> bool:
+    name_l = owner_name.strip().lower()
+    first = name_l.split()[0] if name_l else ""
+    email_l = owner_email.strip().lower()
+    has_name = bool(name_l) and name_l != "user"
+
+    def mentions_owner(txt: str) -> bool:
+        tl = txt.lower()
+        if email_l and email_l in tl:
+            return True
+        if has_name and (name_l in tl or (len(first) >= 3 and re.search(rf"\b{re.escape(first)}\b", tl) is not None)):
+            return True
+        return False
+
+    if to_header.strip():
+        in_to = mentions_owner(to_header)
+        in_cc = bool(cc_header.strip()) and mentions_owner(cc_header)
+        is_broadcast = "undisclosed" in to_header.lower()
+        if not in_to and not is_broadcast and (in_cc or email_l or has_name):
+            if not mentions_owner(body):
+                return True
+
+    greet = re.match(r"^\s*(?:hi|hello|dear|hey|مرحبا|أهلا|عزيزي|الأخ|الأخت)\s+([A-Za-z\u0600-\u06FF]{3,20})", body, re.I)
+    if greet and has_name and not mentions_owner(body):
+        greeted = greet.group(1).lower()
+        if greeted not in ("all", "team", "everyone", "الجميع", first):
+            return True
+    return False
+
+
+def _ingest_message_locked(
+    st: dict[str, Any],
+    *,
+    chan: str,
+    sname: str,
+    saddr: str,
+    subj: str,
+    text: str,
+    ext_id: str = "",
+    to_header: str = "",
+    cc_header: str = "",
+) -> dict[str, Any]:
+    nkey = _norm_key(chan, sname, text)
+    for m in st["messages"]:
+        if (ext_id and m.get("external_id") == ext_id) or _norm_key(
+            m.get("channel", ""), m.get("sender_name", ""), m.get("body", "")
+        ) == nkey:
+            return m
+
+    prof = st["profile"]
+    owner = str(prof.get("name", "User"))
+    owner_email = str(prof.get("email", ""))
+    addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
+
+    ai_raw = ollama_chat(
+        f"You are {owner}'s sharp executive assistant (Owner email: {owner_email or 'unknown'}).\n"
+        f"Analyze this {chan} from {sname}.\n"
+        f"{f'To: {to_header}' + chr(10) if to_header else ''}"
+        f"{f'Cc: {cc_header}' + chr(10) if cc_header else ''}"
+        f"Subject: {subj}\nBody: {text}\n\n"
+        "Rules:\n"
+        f"1. If addressed primarily to other recipients or {owner} is only CC'd without a direct ask, set action_required: false and priority: not_important.\n"
+        "2. priority must be one of: critical, action_needed, attention, not_important.\n"
+        "3. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options.\n"
+        "4. suggested_reply MUST address the specific subject and propose a concrete action/solution in the message language (never generic filler).\n\n"
+        'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
+        '"priority":"critical|action_needed|attention|not_important",'
+        '"needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
+    )
+    parsed_ai = _extract_json(ai_raw) or {}
+    priority = str(parsed_ai.get("priority") or "attention")
+    if priority not in ("critical", "action_needed", "attention", "not_important"):
+        priority = "action_needed"
+    action_req = bool(parsed_ai.get("action_required", priority in ("critical", "action_needed")))
+    analysis = str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}")
+    reply = str(parsed_ai.get("suggested_reply") or f"Hi {sname}, regarding {subj or 'your message'}, let's confirm the next step today.")
+    intent = str(parsed_ai.get("intent_type") or "general")
+    needs_summary = str(parsed_ai.get("needs_summary") or text[:140])
+
+    if addressed_other:
+        action_req = False
+        priority = "not_important"
+        analysis = f"Not addressed directly to {owner} (CC or for another recipient) — FYI only. {analysis}"
+
+    row = {
+        "id": _alloc_id(st),
+        "channel": chan,
+        "sender_name": sname,
+        "sender_address": saddr,
+        "subject": subj,
+        "body": text,
+        "received_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "analysis": analysis,
+        "suggested_reply": reply,
+        "action_required": 1 if action_req else 0,
+        "priority": priority,
+        "status": "unread",
+        "external_id": ext_id,
+        "intent_type": intent,
+        "needs_summary": needs_summary,
+        "transcript": "",
+    }
+    st["messages"].append(row)
+    _record_lifestyle_signal(st, contact_name=sname, topic=f"{chan}:{intent}")
+    return row
+
+
+def _fetch_weather(lat: float, lon: float, city: str) -> dict[str, Any]:
+    try:
+        url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={lat}&longitude={lon}"
+            "&current=temperature_2m,relative_humidity_2m,wind_speed_10m"
+        )
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            cur = json.loads(resp.read().decode("utf-8")).get("current", {})
+            return {
+                "city": city,
+                "temperature_c": cur.get("temperature_2m"),
+                "humidity_pct": cur.get("relative_humidity_2m"),
+                "wind_kmh": cur.get("wind_speed_10m"),
+            }
+    except Exception:
+        return {"city": city, "temperature_c": None}
+
+
+def _fetch_prayers(city: str, country: str, lat: float, lon: float) -> dict[str, str]:
+    try:
+        url = f"https://api.aladhan.com/v1/timings?latitude={lat}&longitude={lon}&method=4"
+        with urllib.request.urlopen(url, timeout=6) as resp:
+            timings = json.loads(resp.read().decode("utf-8")).get("data", {}).get("timings", {})
+            return {k: str(timings[k]) for k in ("Fajr", "Sunrise", "Dhuhr", "Asr", "Maghrib", "Isha") if k in timings}
+    except Exception:
+        return {}
+
+
+def _fetch_nearby_places(lat: float, lon: float, walking_tracks: bool = False) -> list[dict[str, str]]:
+    filt = (
+        f'(node(around:3000,{lat},{lon})["leisure"~"park|track"];'
+        f'way(around:3000,{lat},{lon})["leisure"~"park|track"];'
+        f'way(around:2000,{lat},{lon})["highway"~"footway|pedestrian|path"]["name"];)'
+        if walking_tracks
+        else f'(node(around:2000,{lat},{lon})["amenity"~"mosque|restaurant|cafe|pharmacy|hospital"];'
+        f'node(around:2000,{lat},{lon})["leisure"="fitness_centre"];)'
+    )
+    query = f"[out:json][timeout:8];{filt};out center 15;"
+    data = urllib.parse.urlencode({"data": query}).encode("utf-8")
+    for mirror in (
+        "https://overpass-api.de/api/interpreter",
+        "https://overpass.kumi.systems/api/interpreter",
+        "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
+    ):
+        try:
+            req = urllib.request.Request(
+                mirror,
+                data=data,
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                elements = json.loads(resp.read().decode("utf-8")).get("elements", [])
+                seen: set[str] = set()
+                results: list[dict[str, str]] = []
+                for el in elements:
+                    tags = el.get("tags") or {}
+                    name = str(tags.get("name:en") or tags.get("name") or "").strip()
+                    if not name or name in seen:
+                        continue
+                    seen.add(name)
+                    kind = str(tags.get("leisure") or tags.get("amenity") or tags.get("highway") or "place")
+                    results.append({"name": name, "type": kind})
+                    if len(results) >= 10:
+                        break
+                return results
+        except Exception:
+            continue
+    return []
+
+
 class PersonaaHandler(BaseHTTPRequestHandler):
-    server_version = "PersonaaPC/1.0"
+    server_version = "PersonaaPC/1.1"
 
     def _send_json(self, code: int, data: Any) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -250,10 +574,6 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
-    def _read_json(self) -> dict[str, Any]:
-        obj = self._read_any_json()
-        return obj if isinstance(obj, dict) else {}
-
     def _check_auth(self) -> bool:
         tok = self.headers.get("X-PA-Token", "").strip()
         if tok == API_TOKEN:
@@ -270,6 +590,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             self._send_json(200, {
                 "ok": True,
                 "mode": "local_pc",
+                "remote_url": REMOTE_URL,
                 "ollama_connected": ollama_ok,
                 "ollama_model": _pick_ollama_model(),
                 "installed_models": installed,
@@ -307,7 +628,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             st = _load_state()
             if path == "/profile":
                 for k, v in body.items():
-                    if k not in ("gemini_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token"):
+                    if k not in ("gemini_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token", "home_assistant_token"):
                         st["profile"][k] = v
                 _save_state(st)
                 self._send_json(200, st["profile"])
@@ -369,7 +690,6 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
 
-        # Twilio webhook uses TwiML response (no X-PA-Token from Twilio)
         if path == "/twilio/voice":
             length = int(self.headers.get("Content-Length", "0") or 0)
             raw_form = self.rfile.read(length).decode("utf-8", errors="replace")
@@ -379,27 +699,49 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             speech = (form.get("SpeechResult") or [""])[0]
             with STATE_LOCK:
                 st = _load_state()
-                owner = st["profile"].get("name", "User")
-                ai_reply = ollama_chat(
-                    f"You are {owner}'s polite phone secretary. Answer in 1-2 short spoken sentences. Caller ({caller}) said: {speech or 'Hello'}"
-                ) or f"Hello, you reached {owner}'s assistant. Please leave your message or request an appointment."
-                st["calls"].append({
-                    "id": _alloc_id(st),
-                    "call_sid": call_sid,
-                    "caller_number": caller,
-                    "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "transcript": f"Caller: {speech}\nAssistant: {ai_reply}\n",
-                    "appointment_id": None,
-                    "status": "completed",
-                })
+                owner = str(st["profile"].get("name", "User"))
+                slots = _find_free_slots(st)
+                row = next((c for c in st["calls"] if c.get("call_sid") == call_sid), None)
+                if row is None:
+                    row = {
+                        "id": _alloc_id(st),
+                        "call_sid": call_sid,
+                        "caller_number": caller,
+                        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "transcript": "",
+                        "appointment_id": None,
+                        "status": "in_progress",
+                    }
+                    st["calls"].append(row)
+                if speech:
+                    row["transcript"] += f"Caller: {speech}\n"
+                ai_raw = ollama_chat(
+                    f"You are {owner}'s polite phone secretary. Reply in 1-2 short spoken sentences.\n"
+                    f"Free slots today: {json.dumps(slots[:5])}\n"
+                    f"Transcript:\n{row['transcript']}\nCaller ({caller}) just said: {speech or 'Connected'}\n"
+                    'Return ONLY JSON: {"say": "...", "chosen_slot_iso": "", "done": false}'
+                )
+                parsed_ai = _extract_json(ai_raw) or {}
+                say = str(parsed_ai.get("say") or f"Hello, you reached {owner}'s assistant. How may I help you today?")
+                chosen = str(parsed_ai.get("chosen_slot_iso") or "")
+                done = parsed_ai.get("done") is True
+                if chosen:
+                    appt = _book_appointment(st, f"Call with {caller}", caller, chosen, source="twilio_ai")
+                    if appt:
+                        row["appointment_id"] = appt["id"]
+                row["transcript"] += f"Assistant: {say}\n"
+                if done:
+                    row["status"] = "completed"
                 _save_state(st)
             twiml = (
                 '<?xml version="1.0" encoding="UTF-8"?>'
                 "<Response>"
-                '<Gather input="speech" timeout="4" action="/twilio/voice" method="POST">'
-                f"<Say>{xml_escape(ai_reply)}</Say>"
-                "</Gather>"
-                "</Response>"
+                + (
+                    f"<Say>{xml_escape(say)}</Say><Hangup/>"
+                    if done
+                    else f'<Gather input="speech" timeout="4" action="/twilio/voice" method="POST"><Say>{xml_escape(say)}</Say></Gather>'
+                )
+                + "</Response>"
             ).encode("utf-8")
             self._send_bytes(200, "application/xml; charset=utf-8", twiml)
             return
@@ -423,51 +765,20 @@ class PersonaaHandler(BaseHTTPRequestHandler):
 
         with STATE_LOCK:
             st = _load_state()
-            owner = st["profile"].get("name", "User")
+            owner = str(st["profile"].get("name", "User"))
 
             if path == "/messages/ingest":
-                chan = str(body.get("channel", "message"))
-                sname = str(body.get("sender_name", "Unknown"))
-                saddr = str(body.get("sender_address", sname))
-                subj = str(body.get("subject", ""))
-                text = str(body.get("body", ""))
-                ext_id = str(body.get("external_id", ""))
-                nkey = _norm_key(chan, sname, text)
-                for m in st["messages"]:
-                    if (ext_id and m.get("external_id") == ext_id) or _norm_key(
-                        m.get("channel", ""), m.get("sender_name", ""), m.get("body", "")
-                    ) == nkey:
-                        self._send_json(200, m)
-                        return
-
-                ai_raw = ollama_chat(
-                    f"You are {owner}'s executive assistant.\n"
-                    f"Analyze this {chan} from {sname} (Subject: {subj}):\n{text}\n\n"
-                    'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
-                    '"priority":"critical|action_needed|attention|not_important",'
-                    '"needs_summary":"...","analysis":"specific diagnosis + 2 concrete options/solutions",'
-                    '"action_required":true,"suggested_reply":"concrete non-generic reply in message language"}'
+                row = _ingest_message_locked(
+                    st,
+                    chan=str(body.get("channel", "message")),
+                    sname=str(body.get("sender_name", "Unknown")),
+                    saddr=str(body.get("sender_address", body.get("sender_name", "Unknown"))),
+                    subj=str(body.get("subject", "")),
+                    text=str(body.get("body", "")),
+                    ext_id=str(body.get("external_id", "")),
+                    to_header=str(body.get("to_header", "")),
+                    cc_header=str(body.get("cc_header", "")),
                 )
-                parsed_ai = _extract_json(ai_raw) or {}
-                row = {
-                    "id": _alloc_id(st),
-                    "channel": chan,
-                    "sender_name": sname,
-                    "sender_address": saddr,
-                    "subject": subj,
-                    "body": text,
-                    "received_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "analysis": str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}"),
-                    "suggested_reply": str(parsed_ai.get("suggested_reply") or f"Hi {sname}, regarding {subj or 'your message'}, let's confirm the next step today."),
-                    "action_required": 1 if parsed_ai.get("action_required", True) else 0,
-                    "priority": str(parsed_ai.get("priority") or "action_needed"),
-                    "status": "unread",
-                    "external_id": ext_id,
-                    "intent_type": str(parsed_ai.get("intent_type") or "general"),
-                    "needs_summary": str(parsed_ai.get("needs_summary") or text[:140]),
-                    "transcript": "",
-                }
-                st["messages"].append(row)
                 _save_state(st)
                 self._send_json(200, row)
                 return
@@ -494,25 +805,15 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                             Path(tmp_path).unlink(missing_ok=True)
                     except Exception:
                         pass
-                row = {
-                    "id": _alloc_id(st),
-                    "channel": chan,
-                    "sender_name": sname,
-                    "sender_address": saddr,
-                    "subject": "Voice message",
-                    "body": transcript,
-                    "received_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "analysis": f"Local PC voice note from {sname}.",
-                    "suggested_reply": f"Hi {sname}, I received your voice note.",
-                    "action_required": 1,
-                    "priority": "action_needed",
-                    "status": "unread",
-                    "external_id": "",
-                    "intent_type": "response_needed",
-                    "needs_summary": transcript[:140],
-                    "transcript": transcript,
-                }
-                st["messages"].append(row)
+                row = _ingest_message_locked(
+                    st,
+                    chan=chan,
+                    sname=sname,
+                    saddr=saddr,
+                    subj="Voice message",
+                    text=transcript,
+                )
+                row["transcript"] = transcript
                 _save_state(st)
                 self._send_json(200, row)
                 return
@@ -530,25 +831,101 @@ class PersonaaHandler(BaseHTTPRequestHandler):
 
             if path == "/agent/ask":
                 query = str(body.get("query", ""))
-                ctx = {
-                    "owner": owner,
+                q_lower = query.lower()
+                prof = st["profile"]
+                if body.get("lat") is not None and body.get("lon") is not None:
+                    prof["lat"] = float(body["lat"])
+                    prof["lon"] = float(body["lon"])
+                if isinstance(body.get("profile_hint"), dict):
+                    for k in ("name", "email", "phone", "city", "country", "sleep_start", "sleep_end", "assistant_style"):
+                        v = body["profile_hint"].get(k)
+                        if v:
+                            prof[k] = v
+                owner = str(prof.get("name", "User"))
+                cur_lat = float(prof.get("lat") or 24.7136)
+                cur_lon = float(prof.get("lon") or 46.6753)
+                city = str(prof.get("city") or "Riyadh")
+                country = str(prof.get("country") or "Saudi Arabia")
+
+                action_taken = ""
+                created_reminder: dict[str, Any] | None = None
+                if ("remind" in q_lower or "exercise" in q_lower or "تذكير" in q_lower) and any(
+                    w in q_lower for w in ("set", "add", "create", "أضف", "ذكرني")
+                ):
+                    m_time = re.search(r"\b(\d{2}:\d{2})\b", query)
+                    hhmm = m_time.group(1) if m_time else "18:00"
+                    created_reminder = {"id": _alloc_id(st), "title": query, "time_hhmm": hhmm}
+                    st.setdefault("reminders", []).append(created_reminder)
+                    action_taken += f"Added reminder at {hhmm}.\n"
+
+                if body.get("device_action"):
+                    action_taken += f"{body['device_action']}\n"
+
+                wants_tracks = any(w in q_lower for w in ("walk", "walking", "run", "running", "jog", "track", "park", "trail", "مشي", "جري", "مضمار", "حديقة"))
+                wants_poi = wants_tracks or any(w in q_lower for w in ("nearby", "near", "around", "place", "places", "mosque", "restaurant", "cafe", "pharmacy", "hospital", "gym", "قريب", "أماكن", "مسجد", "مطعم", "نادي"))
+
+                with ThreadPoolExecutor(max_workers=3) as pool:
+                    fut_w = pool.submit(_fetch_weather, cur_lat, cur_lon, city)
+                    fut_p = pool.submit(_fetch_prayers, city, country, cur_lat, cur_lon)
+                    fut_n = pool.submit(_fetch_nearby_places, cur_lat, cur_lon, wants_tracks) if wants_poi else None
+                    weather = fut_w.result()
+                    prayers = fut_p.result()
+                    nearby = fut_n.result() if fut_n else []
+
+                ctx: dict[str, Any] = {
+                    "owner": {
+                        "name": owner,
+                        "email": prof.get("email", ""),
+                        "phone": prof.get("phone", ""),
+                        "style": prof.get("assistant_style", "mate"),
+                        "sleep_hours": f"{prof.get('sleep_start', '23:00')} - {prof.get('sleep_end', '07:00')}",
+                    },
+                    "current_time": datetime.now().strftime("%Y-%m-%d %H:%M (%A)"),
+                    "location": {
+                        "city": city,
+                        "country": country,
+                        "lat": cur_lat,
+                        "lon": cur_lon,
+                        "gps_from_phone": body.get("lat") is not None,
+                    },
+                    "weather": weather,
+                    "prayer_times": prayers,
+                    "free_appointment_slots_today": _find_free_slots(st)[:8],
                     "unread_messages": [m for m in st["messages"] if m.get("status") == "unread"][-15:],
+                    "recent_messages": st["messages"][-15:],
                     "calls": st["calls"][-10:],
-                    "appointments": st["appointments"][-10:],
+                    "appointments": st["appointments"][-15:],
+                    "reminders": st.get("reminders", [])[-15:],
                     "goals": st["goals"],
+                    "goal_alignment": _judge_goal_alignment(st, query),
+                    "lifestyle_memory": st.get("lifestyle_memory", {}),
                 }
+                if nearby:
+                    ctx["nearby_places"] = nearby
+                if body.get("smart_devices"):
+                    ctx["smart_devices"] = body["smart_devices"]
+                if body.get("phone_contacts"):
+                    ctx["phone_contacts"] = body["phone_contacts"]
+
+                _save_state(st)
                 reply = ollama_chat(
-                    f"You are Personaa, {owner}'s private AI assistant running locally via Ollama.\n"
+                    f"You are Personaa ({prof.get('assistant_style', 'mate')}), {owner}'s full private AI assistant running locally via Ollama.\n"
+                    f"You DO have full live access to location, weather, prayer_times, nearby_places, messages, emails, calls, calendar appointments, reminders, goals, lifestyle_memory, contacts, and smart_devices inside the JSON below—use them directly and NEVER say you lack access.\n"
+                    f"Respect goal priority levels (critical > serious > good_to_do > fun) and message priorities (critical > action_needed > attention > not_important).\n"
                     f"Live data: {json.dumps(ctx, ensure_ascii=False)}\n\n"
-                    f"User request: {query}\nAnswer clearly and concretely."
+                    f"User request: {query}\nAnswer concretely in the user's language (Arabic or English)."
                 ) or "Ollama did not respond. Make sure `ollama serve` is running on your PC."
-                self._send_json(200, {"reply": reply})
+                resp_payload: dict[str, Any] = {"reply": f"{action_taken}{reply}".strip()}
+                if created_reminder:
+                    resp_payload["reminder"] = created_reminder
+                self._send_json(200, resp_payload)
                 return
 
             if path == "/calls/free-turn":
                 csid = str(body.get("call_sid", f"free_{int(time.time())}"))
                 caller = str(body.get("caller_number", "Caller"))
                 speech = str(body.get("speech", ""))
+                slots = _find_free_slots(st)
                 row = next((c for c in st["calls"] if c.get("call_sid") == csid), None)
                 if row is None:
                     greeting = f"Hello, you've reached {owner}'s private AI secretary. How can I help?"
@@ -567,18 +944,30 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                         self._send_json(200, {"call_sid": csid, "say": greeting, "done": False})
                         return
                 row["transcript"] += f"Caller: {speech}\n"
-                say = ollama_chat(
-                    f"You are {owner}'s warm AI phone secretary. Reply in 1-2 short sentences.\n"
-                    f"Transcript:\n{row['transcript']}"
-                ) or f"I've noted your request for {owner}. Anything else I should pass along?"
+                ai_raw = ollama_chat(
+                    f"You are {owner}'s warm AI phone secretary. Reply in 1-2 short sentences in the caller's language.\n"
+                    f"Free slots today: {json.dumps(slots[:5])}\n"
+                    f"Transcript:\n{row['transcript']}\n"
+                    'Return ONLY JSON: {"say": "...", "chosen_slot_iso": "", "done": false}'
+                )
+                parsed_ai = _extract_json(ai_raw) or {}
+                say = str(parsed_ai.get("say") or ai_raw or f"I've noted your request for {owner}.")
+                chosen = str(parsed_ai.get("chosen_slot_iso") or "")
+                done = parsed_ai.get("done") is True
+                if chosen:
+                    appt = _book_appointment(st, f"Call appointment with {caller}", caller, chosen, source="ai_call")
+                    if appt:
+                        row["appointment_id"] = appt["id"]
                 row["transcript"] += f"Assistant: {say}\n"
+                if done:
+                    row["status"] = "completed"
                 _save_state(st)
-                self._send_json(200, {"call_sid": csid, "say": say, "done": False})
+                self._send_json(200, {"call_sid": csid, "say": say, "done": done})
                 return
 
             if path == "/goals":
                 tip = ollama_chat(
-                    f"Give 1 short actionable tip for goal '{body.get('title')}' (category: {body.get('category')})."
+                    f"Give 1 short actionable tip for goal '{body.get('title')}' (category: {body.get('category')}, priority: {body.get('priority')})."
                 ) or "Break this into one 20-minute session today."
                 row = {
                     "id": _alloc_id(st),
@@ -593,6 +982,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     "horizon": str(body.get("horizon", "lifetime")),
                 }
                 st["goals"].append(row)
+                _record_lifestyle_signal(st, goal_category=row["category"], topic=f"goal:{row['priority']}:{row['title']}")
                 _save_state(st)
                 self._send_json(200, row)
                 return
@@ -635,21 +1025,131 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/sync/gmail":
-                self._send_json(200, {"synced": 0})
+                token = str(body.get("access_token", "")).strip()
+                if not token:
+                    self._send_json(200, {"synced": 0})
+                    return
+                added = 0
+                try:
+                    req = urllib.request.Request(
+                        "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=10",
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=12) as resp:
+                        msgs = json.loads(resp.read().decode("utf-8")).get("messages", [])
+                    existing_ids = {m.get("external_id") for m in st["messages"]}
+                    for item in msgs:
+                        mid = str(item.get("id", ""))
+                        if not mid or mid in existing_ids:
+                            continue
+                        dreq = urllib.request.Request(
+                            f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}"
+                            "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc",
+                            headers={"Authorization": f"Bearer {token}"},
+                        )
+                        with urllib.request.urlopen(dreq, timeout=10) as dresp:
+                            detail = json.loads(dresp.read().decode("utf-8"))
+                        headers = (detail.get("payload") or {}).get("headers") or []
+                        frm, subj, to_h, cc_h = "Unknown", "(No subject)", "", ""
+                        for h in headers:
+                            hn = str(h.get("name", "")).lower()
+                            if hn == "from":
+                                frm = str(h.get("value", frm))
+                            elif hn == "subject":
+                                subj = str(h.get("value", subj))
+                            elif hn == "to":
+                                to_h = str(h.get("value", to_h))
+                            elif hn == "cc":
+                                cc_h = str(h.get("value", cc_h))
+                        snippet = str(detail.get("snippet") or subj)
+                        _ingest_message_locked(
+                            st,
+                            chan="email",
+                            sname=frm,
+                            saddr=frm,
+                            subj=subj,
+                            text=snippet,
+                            ext_id=mid,
+                            to_header=to_h,
+                            cc_header=cc_h,
+                        )
+                        added += 1
+                    _save_state(st)
+                except Exception:
+                    pass
+                self._send_json(200, {"synced": added})
                 return
 
         self._send_json(404, {"error": f"Unknown POST: {path}"})
 
 
+def _find_cloudflared() -> str | None:
+    found = shutil.which("cloudflared")
+    if found:
+        return found
+    for candidate in (
+        r"C:\Program Files (x86)\cloudflared\cloudflared.exe",
+        r"C:\Program Files\cloudflared\cloudflared.exe",
+    ):
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _start_cloudflared(port: int) -> subprocess.Popen[str] | None:
+    global REMOTE_URL
+    if not ENABLE_TUNNEL:
+        return None
+    exe = _find_cloudflared()
+    if not exe:
+        return None
+
+    proc = subprocess.Popen(
+        [exe, "tunnel", "--url", f"http://127.0.0.1:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    )
+    ready = threading.Event()
+
+    def _reader() -> None:
+        global REMOTE_URL
+        if proc.stdout is None:
+            ready.set()
+            return
+        for line in proc.stdout:
+            m = re.search(r"https://[a-zA-Z0-9\-]+\.trycloudflare\.com", line)
+            if m and not REMOTE_URL:
+                REMOTE_URL = m.group(0)
+                ready.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    ready.wait(timeout=12)
+    return proc
+
+
 def main() -> None:
-    print("=" * 64)
+    srv = ThreadingHTTPServer((HOST, PORT), PersonaaHandler)
+    tunnel_proc = _start_cloudflared(PORT)
+    print("=" * 68)
     print("Personaa Private PC Server")
-    print(f"Listening on   : http://{HOST}:{PORT}")
+    print(f"Local URL      : http://{HOST}:{PORT}")
+    print(f"Remote HTTPS   : {REMOTE_URL or '(cloudflared not found or timed out)'}")
     print(f"Ollama URL     : {OLLAMA_URL} (model: {_pick_ollama_model()})")
     print(f"API Token      : {API_TOKEN}")
-    print("Enter your tunnel HTTPS URL & API Token inside Personaa -> Settings.")
-    print("=" * 64)
-    ThreadingHTTPServer((HOST, PORT), PersonaaHandler).serve_forever()
+    print("Enter Remote HTTPS URL & API Token inside Personaa -> Settings.")
+    print("Keep this ONE window open. Press Ctrl+C to stop both server & tunnel.")
+    print("=" * 68)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+        if tunnel_proc is not None and tunnel_proc.poll() is None:
+            tunnel_proc.terminate()
 
 
 if __name__ == "__main__":

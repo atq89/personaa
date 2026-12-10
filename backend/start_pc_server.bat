@@ -1,5 +1,93 @@
 @echo off
+setlocal
 cd /d "%~dp0"
-if "%OLLAMA_MODEL%"=="" set OLLAMA_MODEL=falcon3:7b
-python pc_server.py
+if "%OLLAMA_MODEL%"=="" set "OLLAMA_MODEL=qwen3:8b"
+
+REM 1. Ensure Python 3.11 is installed (required for Kokoro TTS wheels)
+set "PY311="
+py -3.11 -c "import sys; assert sys.version_info[:2] == (3, 11)" >nul 2>&1
+if not errorlevel 1 (
+    set "PY311=py -3.11"
+) else if exist "%LocalAppData%\Programs\Python\Python311\python.exe" (
+    set "PY311=%LocalAppData%\Programs\Python\Python311\python.exe"
+)
+
+if "%PY311%"=="" (
+    echo Python 3.11 not found. Installing Python 3.11 via winget...
+    winget install -e --id Python.Python.3.11
+    if exist "%LocalAppData%\Programs\Python\Python311\python.exe" (
+        set "PY311=%LocalAppData%\Programs\Python\Python311\python.exe"
+    ) else (
+        py -3.11 -V >nul 2>&1 && set "PY311=py -3.11"
+    )
+)
+
+if "%PY311%"=="" (
+    echo Please install Python 3.11 from https://www.python.org/downloads/release/python-3119/ and re-run.
+    pause
+    exit /b 1
+)
+
+REM 2. Create/reuse isolated Python 3.11 venv for Kokoro + server
+if not exist ".venv\Scripts\python.exe" (
+    echo Creating Python 3.11 virtual environment...
+    %PY311% -m venv .venv
+    if errorlevel 1 (
+        echo Failed to create Python 3.11 venv.
+        pause
+        exit /b 1
+    )
+)
+
+set "VENV_PY=.venv\Scripts\python.exe"
+"%VENV_PY%" -c "import kokoro, soundfile" >nul 2>&1
+if errorlevel 1 (
+    echo Installing Kokoro neural voice dependencies in Python 3.11...
+    "%VENV_PY%" -m pip install --upgrade pip
+    "%VENV_PY%" -m pip install -r pc_requirements.txt
+)
+
+REM 3. Ensure Ollama is installed and running
+where ollama >nul 2>&1
+if errorlevel 1 (
+    echo Ollama not found. Installing Ollama via winget...
+    winget install -e --id Ollama.Ollama
+    if errorlevel 1 (
+        echo Please install Ollama from https://ollama.com and re-run.
+        pause
+        exit /b 1
+    )
+)
+
+ollama list >nul 2>&1
+if errorlevel 1 (
+    echo Starting Ollama service...
+    start "" ollama serve
+    timeout /t 4 >nul
+)
+
+REM 4. Pull Qwen 8B (fallback to Qwen 2.5 7B if needed)
+ollama list | findstr /i "%OLLAMA_MODEL%" >nul 2>&1
+if errorlevel 1 (
+    echo Pulling local AI model %OLLAMA_MODEL% ^(first time only^)...
+    ollama pull %OLLAMA_MODEL%
+    if errorlevel 1 (
+        echo Falling back to qwen2.5:7b...
+        set "OLLAMA_MODEL=qwen2.5:7b"
+        ollama pull qwen2.5:7b
+    )
+)
+
+REM 5. Ensure cloudflared is installed for single-window remote tunnel
+set "CF_OK="
+where cloudflared >nul 2>&1 && set "CF_OK=1"
+if exist "C:\Program Files (x86)\cloudflared\cloudflared.exe" set "CF_OK=1"
+if exist "C:\Program Files\cloudflared\cloudflared.exe" set "CF_OK=1"
+if "%CF_OK%"=="" (
+    echo Installing cloudflared for remote HTTPS access...
+    winget install -e --id Cloudflare.cloudflared
+)
+
+echo Starting Personaa PC Server + Remote Tunnel in ONE window...
+"%VENV_PY%" pc_server.py
 pause

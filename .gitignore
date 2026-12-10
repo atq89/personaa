@@ -46,3 +46,8 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Personaa PC Server runtime (venv, state & API token)
+**/.venv/
+/backend/data/
+__pycache__/

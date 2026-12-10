@@ -115,6 +115,7 @@ class _AgentScreenState extends State<AgentScreen> {
         trimmed,
         lat: coords?.lat,
         lon: coords?.lon,
+        device: widget.device,
       );
       if (!mounted) return;
       setState(() {

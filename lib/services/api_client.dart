@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
+import 'device_bridge.dart';
 import 'gemini_models.dart';
 import 'local_engine.dart';
 
@@ -286,19 +287,82 @@ class ApiClient {
     );
   }
 
-  Future<String> askAgent(String query, {double? lat, double? lon}) async {
+  Future<String> askAgent(
+    String query, {
+    double? lat,
+    double? lon,
+    DeviceBridge? device,
+  }) async {
     if (isStandalone) return local.askAgent(query, lat: lat, lon: lon);
+    final qLower = query.toLowerCase();
+    final prof = await local.fetchProfile();
+
+    final wantsDevices = [
+      'device', 'devices', 'tv', 'ac', 'air', 'purifier', 'fridge', 'lock',
+      'door', 'car', 'watch', 'home', 'smart', 'camera', 'مكيف', 'تلفزيون', 'قفل',
+    ].any((w) => qLower.contains(w));
+    final smartDevices = wantsDevices
+        ? await local.fetchSmartDevices()
+        : <Map<String, dynamic>>[];
+    final deviceAction = (wantsDevices && smartDevices.isNotEmpty)
+        ? await local.controlSmartDevice(query, smartDevices)
+        : null;
+
+    final wantsContacts = [
+      'contact', 'contacts', 'phone', 'number', 'email', 'call', 'whatsapp',
+      'رقم', 'هاتف', 'جهات الاتصال',
+    ].any((w) => qLower.contains(w));
+    final contactsSummary = <Map<String, String>>[];
+    if (wantsContacts && device != null) {
+      try {
+        final contacts = await device.loadContacts();
+        for (final c in contacts.take(30)) {
+          contactsSummary.add({
+            'name': c.displayName,
+            if (c.phones.isNotEmpty) 'phone': c.phones.first.number,
+            if (c.emails.isNotEmpty) 'email': c.emails.first.address,
+          });
+        }
+      } catch (_) {}
+    }
+
     final res = await http
         .post(
           Uri.parse('$baseUrl/agent/ask'),
           headers: _headers,
-          body: jsonEncode({'query': query}),
+          body: jsonEncode({
+            'query': query,
+            if (lat != null) 'lat': lat,
+            if (lon != null) 'lon': lon,
+            'profile_hint': {
+              'name': prof.name,
+              'email': prof.email,
+              'phone': prof.phone,
+              'city': prof.city,
+              'country': prof.country,
+              'sleep_start': prof.sleepStart,
+              'sleep_end': prof.sleepEnd,
+              'assistant_style': prof.assistantStyle,
+            },
+            if (smartDevices.isNotEmpty) 'smart_devices': smartDevices,
+            if (deviceAction != null) 'device_action': deviceAction,
+            if (contactsSummary.isNotEmpty) 'phone_contacts': contactsSummary,
+          }),
         )
-        .timeout(const Duration(seconds: 25));
+        .timeout(const Duration(seconds: 60));
     if (res.statusCode != 200) {
       throw Exception('Agent request failed (${res.statusCode})');
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
+    final rem = data['reminder'];
+    if (rem is Map) {
+      await local.notifications.scheduleDailyReminder(
+        id: (rem['id'] as int?) ?? 901,
+        title: 'Personaa Reminder',
+        body: (rem['title'] ?? query).toString(),
+        timeHhmm: (rem['time_hhmm'] ?? '18:00').toString(),
+      );
+    }
     return (data['reply'] ?? '') as String;
   }
 
