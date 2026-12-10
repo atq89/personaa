@@ -921,6 +921,16 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, resp_payload)
                 return
 
+            m_hangup = re.fullmatch(r"/calls/([^/]+)/hangup", path)
+            if m_hangup:
+                csid = m_hangup.group(1)
+                for c in st["calls"]:
+                    if c.get("call_sid") == csid:
+                        c["status"] = "completed"
+                _save_state(st)
+                self._send_json(200, {"ok": True})
+                return
+
             if path == "/calls/free-turn":
                 csid = str(body.get("call_sid", f"free_{int(time.time())}"))
                 caller = str(body.get("caller_number", "Caller"))

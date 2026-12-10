@@ -842,6 +842,18 @@ class LocalEngine {
     return list.map(CallLogEntry.fromJson).toList();
   }
 
+  Future<void> hangUpCall(String callSid) async {
+    final calls = await _readList(_kCalls);
+    var changed = false;
+    for (final c in calls) {
+      if (c['call_sid'] == callSid && c['status'] != 'completed') {
+        c['status'] = 'completed';
+        changed = true;
+      }
+    }
+    if (changed) await _writeList(_kCalls, calls);
+  }
+
   Future<Map<String, dynamic>> freeCallTurn({
     required String callSid,
     required String callerNumber,

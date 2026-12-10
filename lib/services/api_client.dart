@@ -524,4 +524,17 @@ class ApiClient {
     }
     return jsonDecode(res.body) as Map<String, dynamic>;
   }
+
+  Future<void> hangUpCall(String callSid) async {
+    if (isStandalone) return local.hangUpCall(callSid);
+    try {
+      await http
+          .post(
+            Uri.parse('$baseUrl/calls/$callSid/hangup'),
+            headers: _headers,
+            body: '{}',
+          )
+          .timeout(const Duration(seconds: 10));
+    } catch (_) {}
+  }
 }

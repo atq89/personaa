@@ -146,6 +146,8 @@ class _CallsScreenState extends State<CallsScreen> {
         ),
       ),
     );
+    VoiceService.stop();
+    await widget.api.hangUpCall(callSid);
     await _load();
   }
 
