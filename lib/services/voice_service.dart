@@ -5,9 +5,10 @@ import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import 'secure_vault.dart';
 
-/// Speaks assistant replies aloud using ChatGPT neural voice (OpenAI TTS)
-/// when an OpenAI API key is configured, falling back to Android's built-in
-/// TextToSpeech (English & Arabic) when using Gemini or offline.
+/// Speaks assistant replies aloud using:
+/// 1) PC Server Kokoro Neural TTS (when PC Server URL is configured),
+/// 2) ChatGPT Neural TTS (when OpenAI API key is set),
+/// 3) Android built-in TextToSpeech (English & Arabic) fallback.
 class VoiceService {
   static const MethodChannel _channel =
       MethodChannel('personal_assistant/voice');
@@ -54,9 +55,20 @@ class VoiceService {
     }
   }
 
+  static Future<bool> _playAudioBytes(Uint8List bytes, String ext) async {
+    if (bytes.isEmpty) return false;
+    final file = File(
+      '${Directory.systemTemp.path}/personaa_tts_${DateTime.now().millisecondsSinceEpoch}.$ext',
+    );
+    await file.writeAsBytes(bytes, flush: true);
+    await _channel.invokeMethod('playFile', {'path': file.path});
+    return true;
+  }
+
   static Future<void> speak(
     String text, {
     required SecureVault vault,
+    String? kokoroVoice,
     bool force = false,
   }) async {
     final clean = text.trim();
@@ -64,6 +76,38 @@ class VoiceService {
     if (!force && !(await isEnabled())) return;
 
     final spoken = clean.length > 1200 ? clean.substring(0, 1200) : clean;
+    final prefs = await SharedPreferences.getInstance();
+    final chosenKokoro =
+        (kokoroVoice ?? prefs.getString('kokoro_voice') ?? 'af_heart').trim();
+    final baseUrl = (prefs.getString('backend_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    final apiToken = (prefs.getString('api_token') ?? '').trim();
+
+    // 1. Try PC Server Kokoro Neural TTS first when remote PC server is configured
+    if (baseUrl.isNotEmpty) {
+      try {
+        final res = await http
+            .post(
+              Uri.parse('$baseUrl/tts/kokoro'),
+              headers: {
+                'Content-Type': 'application/json',
+                if (apiToken.isNotEmpty) 'X-PA-Token': apiToken,
+              },
+              body: jsonEncode({
+                'text': spoken,
+                'voice': chosenKokoro.isEmpty ? 'af_heart' : chosenKokoro,
+              }),
+            )
+            .timeout(const Duration(seconds: 15));
+        if (res.statusCode == 200 && res.bodyBytes.length > 100) {
+          final isWav = res.headers['content-type']?.contains('wav') ?? true;
+          if (await _playAudioBytes(res.bodyBytes, isWav ? 'wav' : 'mp3')) {
+            return;
+          }
+        }
+      } catch (_) {}
+    }
+
+    // 2. Try ChatGPT Neural TTS when OpenAI API key is set
     final openAiKey = await vault.readSecret('openai_api_key');
     if (openAiKey.isNotEmpty) {
       final voice = await getOpenAiVoice();
@@ -83,12 +127,8 @@ class VoiceService {
                 }),
               )
               .timeout(const Duration(seconds: 15));
-          if (res.statusCode == 200 && res.bodyBytes.isNotEmpty) {
-            final file = File(
-              '${Directory.systemTemp.path}/personaa_tts_${DateTime.now().millisecondsSinceEpoch}.mp3',
-            );
-            await file.writeAsBytes(res.bodyBytes, flush: true);
-            await _channel.invokeMethod('playFile', {'path': file.path});
+          if (res.statusCode == 200 &&
+              await _playAudioBytes(res.bodyBytes, 'mp3')) {
             return;
           }
           if (res.statusCode != 404 && res.statusCode != 400) break;
@@ -98,6 +138,7 @@ class VoiceService {
       }
     }
 
+    // 3. Fallback: Android built-in TextToSpeech (supports Arabic & English)
     try {
       await _channel.invokeMethod('speakText', {'text': spoken});
     } on MissingPluginException {

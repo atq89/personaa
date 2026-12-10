@@ -20,6 +20,7 @@ class _InboxScreenState extends State<InboxScreen> {
   List<AssistantMessage> _messages = [];
   bool _loading = true;
   bool _notifAccessEnabled = true;
+  String _priorityFilter = 'all';
   String? _error;
 
   @override
@@ -39,6 +40,9 @@ class _InboxScreenState extends State<InboxScreen> {
         const ch = MethodChannel('personal_assistant/notifications');
         notifOk = await ch.invokeMethod<bool>('isNotificationAccessEnabled') ?? true;
       } catch (_) {}
+      if (widget.api.isStandalone) {
+        await widget.api.local.cleanupDuplicateMessages();
+      }
       final list = await widget.api.fetchMessages();
       if (!mounted) return;
       setState(() {
@@ -83,12 +87,16 @@ class _InboxScreenState extends State<InboxScreen> {
     );
     if (confirmed != true) return;
     await widget.api.sendReply(msg.id, ctrl.text);
-    await widget.device.launchEmailOrSms(
+    final err = await widget.device.launchEmailOrSms(
       channel: msg.channel,
       address: msg.senderAddress,
+      senderName: msg.senderName,
       subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
       body: ctrl.text,
     );
+    if (err != null && mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    }
     await _load();
   }
 
@@ -255,103 +263,212 @@ class _InboxScreenState extends State<InboxScreen> {
                         ],
                       ),
                     )
-                  : RefreshIndicator(
-                      onRefresh: _load,
-                      child: ListView.builder(
-                        itemCount: _messages.length,
-                        itemBuilder: (ctx, i) {
-                          final m = _messages[i];
-                          return Card(
-                            margin: const EdgeInsets.symmetric(
+                  : Column(
+                      children: [
+                        SizedBox(
+                          height: 50,
+                          child: ListView(
+                            scrollDirection: Axis.horizontal,
+                            padding: const EdgeInsets.symmetric(
                                 horizontal: 12, vertical: 6),
-                            child: Padding(
-                              padding: const EdgeInsets.all(12),
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Row(
-                                    children: [
-                                      Chip(label: Text(m.channel.toUpperCase())),
-                                      const SizedBox(width: 6),
-                                      Chip(
-                                        label: Text(
-                                            m.intentType.replaceAll('_', ' ')),
-                                      ),
-                                      const SizedBox(width: 8),
-                                      Expanded(
-                                        child: Text(
-                                          m.senderName,
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .titleMedium,
+                            children: [
+                              for (final opt in const [
+                                ('all', 'All'),
+                                ('critical', 'Critical'),
+                                ('action_needed', 'Action Needed'),
+                                ('attention', 'Need Attention'),
+                                ('not_important', 'Not Important'),
+                              ])
+                                Padding(
+                                  padding: const EdgeInsets.only(right: 8),
+                                  child: ChoiceChip(
+                                    label: Text(
+                                      opt.$1 == 'all'
+                                          ? '${opt.$2} (${_messages.length})'
+                                          : '${opt.$2} (${_messages.where((m) => m.priority == opt.$1).length})',
+                                    ),
+                                    selected: _priorityFilter == opt.$1,
+                                    onSelected: (_) =>
+                                        setState(() => _priorityFilter = opt.$1),
+                                  ),
+                                ),
+                            ],
+                          ),
+                        ),
+                        Expanded(
+                          child: RefreshIndicator(
+                            onRefresh: _load,
+                            child: Builder(
+                              builder: (ctx) {
+                                final filtered = _priorityFilter == 'all'
+                                    ? _messages
+                                    : _messages
+                                        .where((m) => m.priority == _priorityFilter)
+                                        .toList();
+                                if (filtered.isEmpty) {
+                                  return ListView(
+                                    children: const [
+                                      Padding(
+                                        padding: EdgeInsets.all(32),
+                                        child: Center(
+                                          child: Text('No messages in this filter.'),
                                         ),
                                       ),
-                                      if (m.actionRequired)
-                                        const Chip(
-                                          label: Text('Action'),
-                                          backgroundColor: Color(0xFFFFE0B2),
+                                    ],
+                                  );
+                                }
+                                return ListView.builder(
+                                  itemCount: filtered.length,
+                                  itemBuilder: (ctx, i) {
+                                    final m = filtered[i];
+                                    final badgeColor = m.priority == 'critical'
+                                        ? const Color(0xFFFFCDD2)
+                                        : m.priority == 'action_needed'
+                                            ? const Color(0xFFFFE0B2)
+                                            : m.priority == 'attention'
+                                                ? const Color(0xFFFFF9C4)
+                                                : const Color(0xFFEEEEEE);
+                                    final badgeLabel = m.priority == 'critical'
+                                        ? 'Critical'
+                                        : m.priority == 'action_needed'
+                                            ? 'Action Needed'
+                                            : m.priority == 'attention'
+                                                ? 'Attention'
+                                                : 'Not Important';
+                                    return Card(
+                                      margin: const EdgeInsets.symmetric(
+                                          horizontal: 12, vertical: 6),
+                                      child: Padding(
+                                        padding: const EdgeInsets.all(12),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            Row(
+                                              children: [
+                                                Chip(
+                                                    label: Text(
+                                                        m.channel.toUpperCase())),
+                                                const SizedBox(width: 6),
+                                                Expanded(
+                                                  child: Text(
+                                                    m.senderName,
+                                                    style: Theme.of(context)
+                                                        .textTheme
+                                                        .titleMedium,
+                                                  ),
+                                                ),
+                                                PopupMenuButton<String>(
+                                                  onSelected: (val) async {
+                                                    await widget.api
+                                                        .updateMessagePriority(
+                                                            m.id, val);
+                                                    await _load();
+                                                  },
+                                                  itemBuilder: (_) => const [
+                                                    PopupMenuItem(
+                                                        value: 'critical',
+                                                        child: Text('Critical')),
+                                                    PopupMenuItem(
+                                                        value: 'action_needed',
+                                                        child:
+                                                            Text('Action Needed')),
+                                                    PopupMenuItem(
+                                                        value: 'attention',
+                                                        child:
+                                                            Text('Need Attention')),
+                                                    PopupMenuItem(
+                                                        value: 'not_important',
+                                                        child:
+                                                            Text('Not Important')),
+                                                  ],
+                                                  child: Chip(
+                                                    label: Text(badgeLabel),
+                                                    backgroundColor: badgeColor,
+                                                  ),
+                                                ),
+                                              ],
+                                            ),
+                                            if (m.subject.isNotEmpty) ...[
+                                              const SizedBox(height: 4),
+                                              Text(
+                                                m.subject,
+                                                style: const TextStyle(
+                                                    fontWeight: FontWeight.w600),
+                                              ),
+                                            ],
+                                            const SizedBox(height: 6),
+                                            Text(m.body),
+                                            const Divider(height: 16),
+                                            if (m.needsSummary.isNotEmpty)
+                                              Text(
+                                                'Needs/Summary: ${m.needsSummary}',
+                                                style: Theme.of(context)
+                                                    .textTheme
+                                                    .bodySmall,
+                                              ),
+                                            Text(
+                                              'AI Analysis: ${m.analysis}',
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodySmall,
+                                            ),
+                                            const SizedBox(height: 8),
+                                            Row(
+                                              mainAxisAlignment:
+                                                  MainAxisAlignment.end,
+                                              children: [
+                                                Text(m.status == 'replied'
+                                                    ? 'Replied'
+                                                    : 'Pending'),
+                                                const Spacer(),
+                                                TextButton(
+                                                  onPressed: () async {
+                                                    await widget.api.sendReply(
+                                                        m.id, m.suggestedReply);
+                                                    final err = await widget.device
+                                                        .launchEmailOrSms(
+                                                      channel: m.channel,
+                                                      address: m.senderAddress,
+                                                      senderName: m.senderName,
+                                                      subject: m.subject.isEmpty
+                                                          ? 'Re: Message'
+                                                          : 'Re: ${m.subject}',
+                                                      body: m.suggestedReply,
+                                                    );
+                                                    if (err != null &&
+                                                        context.mounted) {
+                                                      ScaffoldMessenger.of(
+                                                              context)
+                                                          .showSnackBar(SnackBar(
+                                                              content:
+                                                                  Text(err)));
+                                                    }
+                                                    await _load();
+                                                  },
+                                                  child:
+                                                      const Text('Auto-Send AI'),
+                                                ),
+                                                const SizedBox(width: 8),
+                                                FilledButton.tonal(
+                                                  onPressed: () =>
+                                                      _openReplyDialog(m),
+                                                  child: const Text(
+                                                      'Review & Send'),
+                                                ),
+                                              ],
+                                            ),
+                                          ],
                                         ),
-                                    ],
-                                  ),
-                                  if (m.subject.isNotEmpty) ...[
-                                    const SizedBox(height: 4),
-                                    Text(
-                                      m.subject,
-                                      style: const TextStyle(
-                                          fontWeight: FontWeight.w600),
-                                    ),
-                                  ],
-                                  const SizedBox(height: 6),
-                                  Text(m.body),
-                                  const Divider(height: 16),
-                                  if (m.needsSummary.isNotEmpty)
-                                    Text(
-                                      'Needs/Summary: ${m.needsSummary}',
-                                      style:
-                                          Theme.of(context).textTheme.bodySmall,
-                                    ),
-                                  Text(
-                                    'AI Analysis: ${m.analysis}',
-                                    style:
-                                        Theme.of(context).textTheme.bodySmall,
-                                  ),
-                                  const SizedBox(height: 8),
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.end,
-                                    children: [
-                                      Text(m.status == 'replied'
-                                          ? 'Replied'
-                                          : 'Pending'),
-                                      const Spacer(),
-                                      TextButton(
-                                        onPressed: () async {
-                                          await widget.api
-                                              .sendReply(m.id, m.suggestedReply);
-                                          await widget.device.launchEmailOrSms(
-                                            channel: m.channel,
-                                            address: m.senderAddress,
-                                            subject: m.subject.isEmpty
-                                                ? 'Re: Message'
-                                                : 'Re: ${m.subject}',
-                                            body: m.suggestedReply,
-                                          );
-                                          await _load();
-                                        },
-                                        child: const Text('Auto-Send AI'),
                                       ),
-                                      const SizedBox(width: 8),
-                                      FilledButton.tonal(
-                                        onPressed: () => _openReplyDialog(m),
-                                        child: const Text('Review & Send'),
-                                      ),
-                                    ],
-                                  ),
-                                ],
-                              ),
+                                    );
+                                  },
+                                );
+                              },
                             ),
-                          );
-                        },
-                      ),
+                          ),
+                        ),
+                      ],
                     ),
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _pickAndTranscribeVoiceNote,

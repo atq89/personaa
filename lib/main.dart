@@ -194,7 +194,7 @@ class _AssistantShellState extends State<AssistantShell>
     final pages = [
       AgentScreen(api: _api, device: _device),
       InboxScreen(api: _api, device: _device),
-      CallsScreen(api: _api),
+      CallsScreen(api: _api, device: _device),
       GoalsScreen(api: _api),
       SettingsScreen(api: _api, device: _device),
     ];

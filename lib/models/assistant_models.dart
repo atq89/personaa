@@ -18,6 +18,7 @@ class AssistantProfile {
   final bool appLockEnabled;
   final bool piiMaskingEnabled;
   final String assistantStyle;
+  final String confidentialTerms;
 
   const AssistantProfile({
     required this.name,
@@ -39,6 +40,7 @@ class AssistantProfile {
     this.appLockEnabled = true,
     this.piiMaskingEnabled = true,
     this.assistantStyle = 'mate',
+    this.confidentialTerms = '',
   });
 
   factory AssistantProfile.fromJson(Map<String, dynamic> json) => AssistantProfile(
@@ -61,6 +63,7 @@ class AssistantProfile {
         appLockEnabled: (json['app_lock_enabled'] ?? 1) == 1,
         piiMaskingEnabled: (json['pii_masking_enabled'] ?? 1) == 1,
         assistantStyle: (json['assistant_style'] ?? 'mate') as String,
+        confidentialTerms: (json['confidential_terms'] ?? '') as String,
       );
 
   Map<String, dynamic> toJson() => {
@@ -90,6 +93,7 @@ class AssistantMessage {
   final String intentType;
   final String needsSummary;
   final String transcript;
+  final String priority;
 
   const AssistantMessage({
     required this.id,
@@ -106,24 +110,39 @@ class AssistantMessage {
     this.intentType = 'general',
     this.needsSummary = '',
     this.transcript = '',
-  });
+    String? priority,
+  }) : priority = priority ??
+            (actionRequired
+                ? (intentType == 'problem_reported' ? 'critical' : 'action_needed')
+                : 'not_important');
 
-  factory AssistantMessage.fromJson(Map<String, dynamic> json) => AssistantMessage(
-        id: json['id'] as int,
-        channel: (json['channel'] ?? 'email') as String,
-        senderName: (json['sender_name'] ?? '') as String,
-        senderAddress: (json['sender_address'] ?? '') as String,
-        subject: (json['subject'] ?? '') as String,
-        body: (json['body'] ?? '') as String,
-        receivedAt: (json['received_at'] ?? '') as String,
-        analysis: (json['analysis'] ?? '') as String,
-        suggestedReply: (json['suggested_reply'] ?? '') as String,
-        actionRequired: (json['action_required'] ?? 0) == 1,
-        status: (json['status'] ?? 'unread') as String,
-        intentType: (json['intent_type'] ?? 'general') as String,
-        needsSummary: (json['needs_summary'] ?? '') as String,
-        transcript: (json['transcript'] ?? '') as String,
-      );
+  factory AssistantMessage.fromJson(Map<String, dynamic> json) {
+    final actionReq = (json['action_required'] ?? 0) == 1;
+    final intent = (json['intent_type'] ?? 'general') as String;
+    final rawPriority = (json['priority'] ?? '').toString().trim();
+    final computedPriority = rawPriority.isNotEmpty
+        ? rawPriority
+        : (actionReq
+            ? (intent == 'problem_reported' ? 'critical' : 'action_needed')
+            : 'not_important');
+    return AssistantMessage(
+      id: json['id'] as int,
+      channel: (json['channel'] ?? 'email') as String,
+      senderName: (json['sender_name'] ?? '') as String,
+      senderAddress: (json['sender_address'] ?? '') as String,
+      subject: (json['subject'] ?? '') as String,
+      body: (json['body'] ?? '') as String,
+      receivedAt: (json['received_at'] ?? '') as String,
+      analysis: (json['analysis'] ?? '') as String,
+      suggestedReply: (json['suggested_reply'] ?? '') as String,
+      actionRequired: actionReq,
+      status: (json['status'] ?? 'unread') as String,
+      intentType: intent,
+      needsSummary: (json['needs_summary'] ?? '') as String,
+      transcript: (json['transcript'] ?? '') as String,
+      priority: computedPriority,
+    );
+  }
 }
 
 class CallLogEntry {

@@ -1,9 +1,11 @@
 package com.atq_89.personaa
 
+import android.app.Activity
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
 import android.provider.Settings
+import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -14,11 +16,14 @@ import java.util.Locale
 class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private val notifChannelName = "personal_assistant/notifications"
     private val voiceChannelName = "personal_assistant/voice"
+    private val speechChannelName = "personal_assistant/speech"
+    private val reqSpeechCode = 9402
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var mediaPlayer: MediaPlayer? = null
     private var pendingTtsText: String? = null
+    private var pendingSpeechResult: MethodChannel.Result? = null
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
@@ -95,6 +100,64 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         return enabled.contains(packageName)
     }
 
+    private fun openInstalledApp(appName: String): Boolean {
+        val query = appName.trim().lowercase()
+        if (query.isEmpty()) return false
+        if (query == "settings" || query == "android settings") {
+            startActivity(Intent(Settings.ACTION_SETTINGS))
+            return true
+        }
+        val knownPackages = mapOf(
+            "whatsapp" to "com.whatsapp",
+            "whatsapp business" to "com.whatsapp.w4b",
+            "gmail" to "com.google.android.gm",
+            "outlook" to "com.microsoft.office.outlook",
+            "telegram" to "org.telegram.messenger",
+            "teams" to "com.microsoft.teams",
+            "messages" to "com.google.android.apps.messaging",
+            "youtube" to "com.google.android.youtube",
+            "maps" to "com.google.android.apps.maps",
+            "chrome" to "com.android.chrome",
+            "calendar" to "com.google.android.calendar"
+        )
+        knownPackages[query]?.let { pkg ->
+            packageManager.getLaunchIntentForPackage(pkg)?.let { intent ->
+                startActivity(intent)
+                return true
+            }
+        }
+        val launcherIntent = Intent(Intent.ACTION_MAIN, null).apply {
+            addCategory(Intent.CATEGORY_LAUNCHER)
+        }
+        val apps = packageManager.queryIntentActivities(launcherIntent, 0)
+        for (info in apps) {
+            val label = info.loadLabel(packageManager).toString().lowercase()
+            if (label == query || label.contains(query)) {
+                packageManager.getLaunchIntentForPackage(info.activityInfo.packageName)?.let { intent ->
+                    startActivity(intent)
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqSpeechCode) {
+            val res = pendingSpeechResult
+            pendingSpeechResult = null
+            if (res != null) {
+                if (resultCode == Activity.RESULT_OK && data != null) {
+                    val matches = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                    res.success(matches?.firstOrNull() ?: "")
+                } else {
+                    res.success("")
+                }
+            }
+        }
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         ensureTts()
@@ -119,6 +182,10 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         startActivity(intent)
                         result.success(true)
                     }
+                    "openApp" -> {
+                        val name = call.argument<String>("name") ?: ""
+                        result.success(openInstalledApp(name))
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -140,6 +207,38 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     "stop" -> {
                         stopPlayback()
                         result.success(true)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, speechChannelName)
+            .setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "listenOnce" -> {
+                        if (pendingSpeechResult != null) {
+                            result.success("")
+                            return@setMethodCallHandler
+                        }
+                        stopPlayback()
+                        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                            putExtra(
+                                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                            )
+                            putExtra(
+                                RecognizerIntent.EXTRA_PROMPT,
+                                call.argument<String>("prompt") ?: "Speak to Personaa..."
+                            )
+                        }
+                        try {
+                            pendingSpeechResult = result
+                            @Suppress("DEPRECATION")
+                            startActivityForResult(intent, reqSpeechCode)
+                        } catch (_: Exception) {
+                            pendingSpeechResult = null
+                            result.success("")
+                        }
                     }
                     else -> result.notImplemented()
                 }

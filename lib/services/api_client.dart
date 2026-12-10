@@ -24,9 +24,11 @@ class ApiClient {
     apiToken = prefs.getString('api_token') ?? '';
   }
 
-  Future<void> saveConnectionSettings(String url, {String token = ''}) async {
+  Future<void> saveConnectionSettings(String url, {String? token}) async {
     baseUrl = url.trim();
-    apiToken = token.trim();
+    if (token != null) {
+      apiToken = token.trim();
+    }
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString('backend_url', baseUrl);
     await prefs.setString('api_token', apiToken);
@@ -216,6 +218,20 @@ class ApiClient {
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
       throw Exception('Failed to send reply (${res.statusCode})');
+    }
+  }
+
+  Future<void> updateMessagePriority(int messageId, String priority) async {
+    if (isStandalone) return local.updateMessagePriority(messageId, priority);
+    final res = await http
+        .patch(
+          Uri.parse('$baseUrl/messages/$messageId'),
+          headers: _headers,
+          body: jsonEncode({'priority': priority}),
+        )
+        .timeout(const Duration(seconds: 12));
+    if (res.statusCode != 200) {
+      throw Exception('Failed to update message priority (${res.statusCode})');
     }
   }
 

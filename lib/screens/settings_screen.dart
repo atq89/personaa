@@ -28,6 +28,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _cityCtrl = TextEditingController(text: 'Riyadh');
   final _countryCtrl = TextEditingController(text: 'Saudi Arabia');
   final _backendCtrl = TextEditingController();
+  final _tokenCtrl = TextEditingController();
+  final _confidentialCtrl = TextEditingController();
   final _geminiCtrl = TextEditingController();
   final _openAiCtrl = TextEditingController();
   final _haUrlCtrl = TextEditingController();
@@ -55,6 +57,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   void initState() {
     super.initState();
     _backendCtrl.text = widget.api.baseUrl;
+    _tokenCtrl.text = widget.api.apiToken;
     _load();
   }
 
@@ -86,6 +89,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _autoReplyMessages = p.autoReplyMessages;
         _appLockEnabled = p.appLockEnabled;
         _piiMaskingEnabled = p.piiMaskingEnabled;
+        _confidentialCtrl.text = p.confidentialTerms;
         _voiceEnabled = voiceOn;
         _notifAccessEnabled = notifOk;
         _openAiVoice = openAiVoice;
@@ -104,7 +108,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Future<void> _save() async {
-    await widget.api.saveConnectionSettings(_backendCtrl.text);
+    await widget.api.saveConnectionSettings(
+      _backendCtrl.text,
+      token: _tokenCtrl.text,
+    );
     final payload = <String, dynamic>{
       'name': _nameCtrl.text.trim(),
       'email': _emailCtrl.text.trim(),
@@ -118,6 +125,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'auto_reply_messages': _autoReplyMessages ? 1 : 0,
       'app_lock_enabled': _appLockEnabled ? 1 : 0,
       'pii_masking_enabled': _piiMaskingEnabled ? 1 : 0,
+      'confidential_terms': _confidentialCtrl.text.trim(),
       'assistant_style': _assistantStyle,
       'kokoro_voice': _kokoroVoice,
       'home_assistant_url': _haUrlCtrl.text.trim(),
@@ -141,6 +149,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       payload['twilio_phone_number'] = _twilioNumCtrl.text.trim();
     }
     try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('kokoro_voice', _kokoroVoice);
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await widget.api.updateProfile(payload);
@@ -358,9 +368,17 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SwitchListTile(
           value: _piiMaskingEnabled,
           onChanged: (v) => setState(() => _piiMaskingEnabled = v),
-          title: const Text('Mask Personal Info Before AI'),
-          subtitle: const Text('Redacts emails, phones, IDs & names before AI calls'),
+          title: const Text('Mask Personal & Business Info Before AI'),
+          subtitle: const Text('Redacts emails, phones, IBAN, CR, VAT, IDs, company & personal names'),
         ),
+        TextField(
+          controller: _confidentialCtrl,
+          decoration: const InputDecoration(
+            labelText: 'Extra Company / Confidential Words to Mask (comma-separated)',
+            hintText: 'e.g. Acme Trading, Project Falcon, Client X',
+          ),
+        ),
+        const SizedBox(height: 8),
         SwitchListTile(
           value: _voiceEnabled,
           onChanged: (v) => setState(() => _voiceEnabled = v),
@@ -422,8 +440,32 @@ class _SettingsScreenState extends State<SettingsScreen> {
         TextField(
           controller: _backendCtrl,
           decoration: const InputDecoration(
-            labelText: 'Optional Cloud Server URL (blank = Standalone)',
+            labelText: 'PC Server / Cloud URL (blank = Standalone)',
+            hintText: 'e.g. https://personaa.yourdomain.com',
           ),
+        ),
+        TextField(
+          controller: _tokenCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'PC Server API Token (X-PA-Token, optional)',
+          ),
+        ),
+        const SizedBox(height: 6),
+        OutlinedButton.icon(
+          onPressed: () async {
+            await widget.api.saveConnectionSettings(
+              _backendCtrl.text,
+              token: _tokenCtrl.text,
+            );
+            final res = await widget.api.testBackendConnection();
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text((res['detail'] ?? 'Done').toString())),
+            );
+          },
+          icon: const Icon(Icons.cloud_done),
+          label: const Text('Test PC Server Connection'),
         ),
         if (_kokoroVoices.isNotEmpty) ...[
           const SizedBox(height: 12),

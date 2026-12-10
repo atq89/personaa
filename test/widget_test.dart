@@ -159,5 +159,50 @@ void main() {
     expect(align, contains('weekly'));
     // Fresh goals created just now should not trigger another tip right away.
     expect(await newPhoneEngine.maybeRefreshPeriodicGoalTips(), isNull);
+
+    // Duplicate message prevention (even if externalId differs on notification re-post)
+    final m1 = await newPhoneEngine.ingestMessage(
+      channel: 'whatsapp',
+      senderName: 'Sara',
+      senderAddress: 'Sara',
+      subject: '',
+      body: 'Please approve invoice #44 today',
+      externalId: 'wa-100',
+    );
+    final m2 = await newPhoneEngine.ingestMessage(
+      channel: 'whatsapp',
+      senderName: 'Sara',
+      senderAddress: 'Sara',
+      subject: '',
+      body: 'Please approve invoice #44 today',
+      externalId: 'wa-101',
+    );
+    expect(m2.id, m1.id);
+
+    // Email addressed to someone else (owner CC'd) -> not_important & actionRequired false
+    await newPhoneEngine.updateProfile({'name': 'Ahmed', 'email': 'ahmed@co.com'});
+    final ccEmail = await newPhoneEngine.ingestMessage(
+      channel: 'email',
+      senderName: 'Finance',
+      senderAddress: 'fin@co.com',
+      subject: 'Urgent approval needed',
+      body: 'Hi Khalid, please confirm the PO today.',
+      externalId: 'mail-cc-1',
+      toHeader: 'khalid@co.com',
+      ccHeader: 'ahmed@co.com',
+    );
+    expect(ccEmail.actionRequired, isFalse);
+    expect(ccEmail.priority, 'not_important');
+
+    // Business & confidential masking (IBAN, CR, VAT, Company, Custom Term)
+    const bizText =
+        'Pay Acme Trading LLC (CR: 1010456789, VAT: 310123456700003) to IBAN SA0380000000608010167519 for Project Falcon.';
+    final bizMask = PiiGuard.mask(bizText, confidentialTerms: ['Project Falcon']);
+    expect(bizMask.maskedText, isNot(contains('Acme Trading LLC')));
+    expect(bizMask.maskedText, isNot(contains('1010456789')));
+    expect(bizMask.maskedText, isNot(contains('310123456700003')));
+    expect(bizMask.maskedText, isNot(contains('SA0380000000608010167519')));
+    expect(bizMask.maskedText, isNot(contains('Project Falcon')));
+    expect(PiiGuard.unmask(bizMask.maskedText, bizMask.tokenMap), bizText);
   });
 }

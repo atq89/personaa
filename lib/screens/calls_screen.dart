@@ -1,12 +1,14 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/device_bridge.dart';
 import '../services/voice_service.dart';
 
 class CallsScreen extends StatefulWidget {
   final ApiClient api;
+  final DeviceBridge? device;
 
-  const CallsScreen({super.key, required this.api});
+  const CallsScreen({super.key, required this.api, this.device});
 
   @override
   State<CallsScreen> createState() => _CallsScreenState();
@@ -89,6 +91,30 @@ class _CallsScreenState extends State<CallsScreen> {
             ),
           ),
           actions: [
+            if (widget.device != null)
+              IconButton(
+                tooltip: 'Speak by Voice',
+                onPressed: () async {
+                  final spoken = await widget.device!.listenVoiceCommand(
+                    prompt: 'Speak as caller...',
+                  );
+                  if (spoken.isEmpty) return;
+                  log.add('Caller: $spoken');
+                  setLocal(() {});
+                  final res = await widget.api.freeCallTurn(
+                    callSid: callSid,
+                    callerNumber: 'In-App Caller',
+                    speech: spoken,
+                  );
+                  log.add('Assistant: ${res['say']}');
+                  VoiceService.speak(
+                    (res['say'] ?? '').toString(),
+                    vault: widget.api.local.vault,
+                  );
+                  setLocal(() {});
+                },
+                icon: const Icon(Icons.mic),
+              ),
             TextButton(
               onPressed: () {
                 VoiceService.stop();

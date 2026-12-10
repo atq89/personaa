@@ -36,15 +36,58 @@ class _AgentScreenState extends State<AgentScreen> {
 
   static const _quickPrompts = [
     'Daily briefing',
-    'Summarize my emails and tell me what action to take',
+    'Summarize critical & action needed messages',
     'Summarize all my calls',
     'What appointments do I have today?',
+    'Open WhatsApp',
     'Walking & running tracks near me',
-    'Nearby places & POIs around me',
     'What is the weather today?',
     'What are today\'s prayer times?',
-    'Check my exercise reminders',
   ];
+
+  Future<String?> _tryLocalDeviceCommand(String trimmed) async {
+    final openMatch = RegExp(
+      r'^(?:open|launch|start|افتح)\s+(.+)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (openMatch != null && widget.device != null) {
+      final target = openMatch.group(1)!.trim();
+      final ok = await widget.device!.openInstalledApp(target);
+      return ok
+          ? 'Opening $target...'
+          : 'Could not find an installed app matching "$target".';
+    }
+
+    final sendMatch = RegExp(
+      r'^(?:send|write|message|أرسل|راسل)\s+(?:a\s+)?(whatsapp|email|sms|text)\s+(?:to|إلى)\s+(.+?)\s+(?:saying|with|that|:|\-)\s*(.+)$',
+      caseSensitive: false,
+    ).firstMatch(trimmed);
+    if (sendMatch != null && widget.device != null) {
+      final rawChan = sendMatch.group(1)!.toLowerCase();
+      final channel = rawChan == 'text' ? 'sms' : rawChan;
+      final recipient = sendMatch.group(2)!.trim();
+      final msgBody = sendMatch.group(3)!.trim();
+      final err = await widget.device!.launchEmailOrSms(
+        channel: channel,
+        address: recipient,
+        senderName: recipient,
+        subject: 'Message',
+        body: msgBody,
+      );
+      return err ?? 'Opened $channel to send your message to $recipient.';
+    }
+    return null;
+  }
+
+  Future<void> _listenVoiceCommand() async {
+    if (widget.device == null || _sending) return;
+    final spoken = await widget.device!.listenVoiceCommand(
+      prompt: 'Ask Personaa or say a command...',
+    );
+    if (spoken.isNotEmpty) {
+      await _send(spoken);
+    }
+  }
 
   Future<void> _send(String text) async {
     final trimmed = text.trim();
@@ -55,6 +98,18 @@ class _AgentScreenState extends State<AgentScreen> {
       _sending = true;
     });
     try {
+      final localReply = await _tryLocalDeviceCommand(trimmed);
+      if (localReply != null) {
+        if (!mounted) return;
+        setState(() {
+          _history.add({'role': 'assistant', 'text': localReply});
+          _sending = false;
+        });
+        if (_voiceOn) {
+          VoiceService.speak(localReply, vault: widget.api.local.vault, force: true);
+        }
+        return;
+      }
       final coords = await widget.device?.getCurrentCoordinates();
       final reply = await widget.api.askAgent(
         trimmed,
@@ -137,6 +192,11 @@ class _AgentScreenState extends State<AgentScreen> {
                 ),
               ),
               const SizedBox(width: 8),
+              IconButton(
+                tooltip: 'Speak voice command',
+                onPressed: _sending ? null : _listenVoiceCommand,
+                icon: const Icon(Icons.mic),
+              ),
               IconButton(
                 tooltip: _voiceOn ? 'Mute voice' : 'Unmute voice',
                 onPressed: () async {

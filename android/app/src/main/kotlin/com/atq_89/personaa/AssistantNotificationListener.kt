@@ -36,7 +36,9 @@ class AssistantNotificationListener : NotificationListenerService() {
     }
 
     override fun onNotificationPosted(sbn: StatusBarNotification) {
-        if ((sbn.notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        val flags = sbn.notification.flags
+        if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
+        if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
         val channel = CHANNEL_MAP[sbn.packageName] ?: return
         val extras = sbn.notification.extras
         val title = (extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
@@ -53,15 +55,26 @@ class AssistantNotificationListener : NotificationListenerService() {
             else -> baseText
         }
         if (title.isEmpty() || text.isEmpty()) return
+        val lowerText = text.lowercase()
+        if (Regex("^\\d+\\s+(?:new\\s+)?messages?\$").matches(lowerText) ||
+            lowerText.contains("checking for new messages")) {
+            return
+        }
 
+        val contentId = "${sbn.packageName}:${title.lowercase().hashCode()}:${text.trim().hashCode()}"
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val arr = JSONArray(prefs.getString(KEY_QUEUE, "[]") ?: "[]")
+        for (i in 0 until arr.length()) {
+            if (arr.optJSONObject(i)?.optString("external_id") == contentId) {
+                return
+            }
+        }
         val item = JSONObject().apply {
             put("channel", channel)
             put("sender_name", title)
             put("sender_address", title)
             put("body", text)
-            put("external_id", "${sbn.packageName}:${sbn.id}:${sbn.postTime}")
+            put("external_id", contentId)
         }
         arr.put(item)
         prefs.edit().putString(KEY_QUEUE, arr.toString()).apply()
