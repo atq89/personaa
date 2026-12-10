@@ -120,20 +120,25 @@ def _alloc_id(st: dict[str, Any]) -> int:
     return nid
 
 
-def _pick_ollama_model() -> str:
+def _ollama_tags() -> tuple[bool, list[str]]:
     try:
         with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             names = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
-            if OLLAMA_MODEL in names:
-                return OLLAMA_MODEL
-            for n in names:
-                if "falcon" in n.lower():
-                    return n
-            if names:
-                return names[0]
+            return True, names
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        pass
+        return False, []
+
+
+def _pick_ollama_model() -> str:
+    _, names = _ollama_tags()
+    if OLLAMA_MODEL in names:
+        return OLLAMA_MODEL
+    for n in names:
+        if "falcon" in n.lower():
+            return n
+    if names:
+        return names[0]
     return OLLAMA_MODEL
 
 
@@ -261,9 +266,13 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         path = parsed.path.rstrip("/") or "/"
 
         if path == "/health":
+            ollama_ok, installed = _ollama_tags()
             self._send_json(200, {
                 "ok": True,
+                "mode": "local_pc",
+                "ollama_connected": ollama_ok,
                 "ollama_model": _pick_ollama_model(),
+                "installed_models": installed,
                 "kokoro_available": importlib.util.find_spec("kokoro") is not None,
             })
             return
@@ -457,6 +466,51 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     "intent_type": str(parsed_ai.get("intent_type") or "general"),
                     "needs_summary": str(parsed_ai.get("needs_summary") or text[:140]),
                     "transcript": "",
+                }
+                st["messages"].append(row)
+                _save_state(st)
+                self._send_json(200, row)
+                return
+
+            if path == "/messages/ingest-voice":
+                chan = str(body.get("channel", "whatsapp"))
+                sname = str(body.get("sender_name", "Unknown"))
+                saddr = str(body.get("sender_address", sname))
+                transcript = "(Voice note received on PC server; install whisper for local transcription)"
+                audio_b64 = str(body.get("audio_base64", ""))
+                if audio_b64:
+                    try:
+                        import tempfile
+                        import whisper  # type: ignore
+
+                        raw_bytes = base64.b64decode(audio_b64)
+                        with tempfile.NamedTemporaryFile(suffix=".ogg", delete=False) as tf:
+                            tf.write(raw_bytes)
+                            tmp_path = tf.name
+                        try:
+                            w_model = whisper.load_model("base")
+                            transcript = str(w_model.transcribe(tmp_path).get("text", "")).strip() or transcript
+                        finally:
+                            Path(tmp_path).unlink(missing_ok=True)
+                    except Exception:
+                        pass
+                row = {
+                    "id": _alloc_id(st),
+                    "channel": chan,
+                    "sender_name": sname,
+                    "sender_address": saddr,
+                    "subject": "Voice message",
+                    "body": transcript,
+                    "received_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "analysis": f"Local PC voice note from {sname}.",
+                    "suggested_reply": f"Hi {sname}, I received your voice note.",
+                    "action_required": 1,
+                    "priority": "action_needed",
+                    "status": "unread",
+                    "external_id": "",
+                    "intent_type": "response_needed",
+                    "needs_summary": transcript[:140],
+                    "transcript": transcript,
                 }
                 st["messages"].append(row)
                 _save_state(st)

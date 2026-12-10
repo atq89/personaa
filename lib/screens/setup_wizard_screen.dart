@@ -35,6 +35,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   };
 
   final _backendCtrl = TextEditingController();
+  final _tokenCtrl = TextEditingController();
   final _nameCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
@@ -55,6 +56,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   void initState() {
     super.initState();
     _backendCtrl.text = widget.api.baseUrl;
+    _tokenCtrl.text = widget.api.apiToken;
     _checkAndPromptPermissions();
   }
 
@@ -65,8 +67,8 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   }
 
   Future<void> _testServer() async {
-    await widget.api.saveConnectionSettings(_backendCtrl.text);
-    setState(() => _serverTestMsg = 'Checking server...');
+    await widget.api.saveConnectionSettings(_backendCtrl.text, token: _tokenCtrl.text);
+    setState(() => _serverTestMsg = 'Checking PC server...');
     final res = await widget.api.testBackendConnection();
     if (!mounted) return;
     setState(() => _serverTestMsg = (res['detail'] ?? 'Done').toString());
@@ -95,7 +97,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
   Future<void> _finish() async {
     setState(() => _saving = true);
     try {
-      await widget.api.saveConnectionSettings(_backendCtrl.text);
+      await widget.api.saveConnectionSettings(_backendCtrl.text, token: _tokenCtrl.text);
       final payload = <String, dynamic>{
         'name': _nameCtrl.text.trim().isEmpty ? 'User' : _nameCtrl.text.trim(),
         'email': _emailCtrl.text.trim(),
@@ -293,14 +295,14 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
           ),
           Step(
-            title: const Text('Cloud Call Forwarding (Optional)'),
+            title: const Text('Private PC Server & Calls (Optional)'),
             isActive: _step >= 2,
             content: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text(
-                  'Personaa works standalone on your phone for free! '
-                  'Only fill this step if you want Twilio cloud call forwarding on iPhone.',
+                  'Leave blank to run standalone on your phone, OR enter your '
+                  'PC Server URL (running Ollama + Kokoro) to use your own local AI privately from anywhere.',
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
@@ -312,7 +314,14 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 TextField(
                   controller: _backendCtrl,
                   decoration: const InputDecoration(
-                    labelText: 'Optional Cloud Server URL (leave blank for standalone)',
+                    labelText: 'Private PC Server URL (Ollama + Kokoro, blank = Standalone)',
+                  ),
+                ),
+                TextField(
+                  controller: _tokenCtrl,
+                  obscureText: true,
+                  decoration: const InputDecoration(
+                    labelText: 'PC Server API Token (X-PA-Token)',
                   ),
                 ),
                 const SizedBox(height: 6),

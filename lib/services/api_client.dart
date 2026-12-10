@@ -47,7 +47,21 @@ class ApiClient {
           .get(Uri.parse('$baseUrl/health'), headers: _headers)
           .timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
-        return {'ok': true, 'detail': 'Connected to cloud backend!'};
+        try {
+          final data = jsonDecode(res.body) as Map<String, dynamic>;
+          final model = (data['ollama_model'] ?? '').toString();
+          final ollamaOk = data['ollama_connected'] == true;
+          final kokoroOk = data['kokoro_available'] == true;
+          if (model.isNotEmpty || data['mode'] == 'local_pc') {
+            return {
+              'ok': true,
+              'detail': ollamaOk
+                  ? 'Connected to PC Server (Local Ollama: $model, Kokoro: ${kokoroOk ? "ON" : "OFF"})'
+                  : 'PC Server reachable, but Ollama is NOT running on PC (start Ollama first).',
+            };
+          }
+        } catch (_) {}
+        return {'ok': true, 'detail': 'Connected to Private PC Server!'};
       }
       return {'ok': false, 'detail': 'Server returned HTTP ${res.statusCode}'};
     } catch (e) {
