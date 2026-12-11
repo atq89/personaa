@@ -45,18 +45,28 @@ if errorlevel 1 (
     echo Installing Kokoro ^(EN^) and Piper ^(AR^) local voice dependencies in Python 3.11...
     "%VENV_PY%" -m pip install --upgrade pip
     "%VENV_PY%" -m pip install -r pc_requirements.txt
+    if errorlevel 1 echo [WARN] Voice package install failed; check internet/Python 3.11 wheels. Server will still start.
 )
 
-if not exist "data\voices\ar_JO-kareem-medium.onnx" (
-    echo Downloading local Arabic Piper voice ^(first time only^)...
-    "%VENV_PY%" -c "import pc_server; pc_server._ensure_piper_arabic()"
+set "NEED_AR_VOICE="
+if not exist "data\voices\ar_JO-kareem-medium.onnx" set "NEED_AR_VOICE=1"
+if not exist "data\voices\ar_JO-kareem-medium.onnx.json" set "NEED_AR_VOICE=1"
+if "%NEED_AR_VOICE%"=="1" (
+    "%VENV_PY%" -c "import piper" >nul 2>&1
+    if not errorlevel 1 (
+        echo Downloading local Arabic Piper voice ^(first time only^)...
+        "%VENV_PY%" -c "import pc_server; pc_server._ensure_piper_arabic()"
+    )
 )
 
 REM 3. Ensure Ollama is installed and running
+if exist "%LocalAppData%\Programs\Ollama\ollama.exe" set "PATH=%LocalAppData%\Programs\Ollama;%PATH%"
 where ollama >nul 2>&1
 if errorlevel 1 (
     echo Ollama not found. Installing Ollama via winget...
     winget install -e --id Ollama.Ollama
+    if exist "%LocalAppData%\Programs\Ollama\ollama.exe" set "PATH=%LocalAppData%\Programs\Ollama;%PATH%"
+    where ollama >nul 2>&1
     if errorlevel 1 (
         echo Please install Ollama from https://ollama.com and re-run.
         pause
