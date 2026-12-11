@@ -48,14 +48,14 @@ class _CallsScreenState extends State<CallsScreen> {
     }
   }
 
-  Future<void> _sendCallbackMessage(String callerNumber, String channel) async {
+  Future<void> _sendCallbackMessage(String callerNumber) async {
     final prof = await widget.api.fetchProfile();
     final owner = prof.name.trim().isEmpty ? 'User' : prof.name.trim();
     final msg =
-        "Hi, this is $owner's Assistant. $owner missed your call — how can I help you? "
-        'Please reply with your request or preferred time and I will book an appointment on $owner\'s calendar.';
+        'مرحباً، معك المساعد الشخصي لـ $owner. $owner لم يتمكن من الرد على اتصالك الآن — كيف أقدر أساعدك؟ أرسل طلبك أو الوقت المناسب لك وسأنسق الموعد.\n\n'
+        "Hi, this is $owner's Assistant. $owner missed your call — how can I help you? Reply with your request or preferred time and I'll schedule it.";
     final err = await widget.device?.launchEmailOrSms(
-      channel: channel,
+      channel: 'whatsapp',
       address: callerNumber,
       senderName: callerNumber,
       subject: 'Callback from $owner',
@@ -65,7 +65,7 @@ class _CallsScreenState extends State<CallsScreen> {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           content: Text(
-            err ?? 'Sent Assistant callback to $callerNumber via $channel!',
+            err ?? 'Opened WhatsApp Assistant callback to $callerNumber!',
           ),
         ),
       );
@@ -254,18 +254,9 @@ class _CallsScreenState extends State<CallsScreen> {
                                       ),
                                       ActionChip(
                                         avatar: const Icon(Icons.chat, size: 16),
-                                        label: const Text('WhatsApp Callback'),
+                                        label: const Text('WhatsApp Callback (AR/EN)'),
                                         onPressed: () => _sendCallbackMessage(
                                           c.callerNumber,
-                                          'whatsapp',
-                                        ),
-                                      ),
-                                      ActionChip(
-                                        avatar: const Icon(Icons.sms, size: 16),
-                                        label: const Text('SMS Callback'),
-                                        onPressed: () => _sendCallbackMessage(
-                                          c.callerNumber,
-                                          'sms',
                                         ),
                                       ),
                                     ],

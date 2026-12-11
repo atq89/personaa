@@ -423,25 +423,28 @@ class LocalEngine {
       ownerEmail: ownerEmail,
     );
 
+    final freeSlots = await findFreeSlots();
     final prompt =
         'You are $owner\'s sharp executive assistant (Owner email: ${ownerEmail.isEmpty ? "unknown" : ownerEmail}).\n'
         'Analyze this $channel message deeply.\n'
         'From: $senderName\n'
         '${toHeader.isNotEmpty ? "To: $toHeader\n" : ""}'
         '${ccHeader.isNotEmpty ? "Cc: $ccHeader\n" : ""}'
-        'Subject: $subject\nBody: $body\n\n'
+        'Subject: $subject\nBody: $body\n'
+        'Available calendar slots today: ${jsonEncode(freeSlots.take(6).toList())}\n\n'
         'Rules:\n'
         '1. Check if the message is directly addressed to $owner or only CC\'d / addressed to other people. '
         'If addressed to others without a direct request to $owner, set "action_required": false and "priority": "not_important".\n'
         '2. Choose "priority": "critical" (urgent outage, deadline today, critical escalation), '
         '"action_needed" (direct request/meeting/decision needed from $owner), '
         '"attention" (worth keeping an eye on, follow-up soon), or "not_important" (FYI, CC-only, newsletters, addressed to others).\n'
-        '3. "analysis" MUST cite specific subject details, diagnosis/impact, and 2 concrete proposed solutions or options.\n'
-        '4. "suggested_reply" MUST directly address the exact subject and propose a concrete solution/date/answer in the same language as the message (Arabic or English). Never write generic filler like "I will review and get back to you".\n\n'
+        '3. If the sender confirms/requests a specific free slot from the list, set "chosen_slot_iso" to that exact slot; otherwise set "chosen_slot_iso": "" and if they asked for a meeting, offer 2-3 free slots in "suggested_reply".\n'
+        '4. "analysis" MUST cite specific subject details, diagnosis/impact, and 2 concrete proposed solutions or options.\n'
+        '5. "suggested_reply" MUST directly address the exact subject and propose a concrete solution/date/answer in the same language as the message (Arabic or English). Never write generic filler like "I will review and get back to you".\n\n'
         'Return ONLY valid JSON with keys: '
         '"intent_type" ("meeting_request"|"problem_reported"|"response_needed"|"info_delivered"|"general"), '
         '"priority" ("critical"|"action_needed"|"attention"|"not_important"), '
-        '"needs_summary", "analysis", "action_required" (bool), "suggested_reply".';
+        '"chosen_slot_iso", "needs_summary", "analysis", "action_required" (bool), "suggested_reply".';
     final raw = await _generateAi(prompt, knownNames: [senderName]);
     final parsed = raw != null ? _extractJson(raw) : null;
 
@@ -451,6 +454,7 @@ class LocalEngine {
     String needsSummary = '';
     String analysis = '';
     String reply = '';
+    String chosenSlot = '';
 
     if (parsed != null &&
         (parsed.containsKey('suggested_reply') || parsed.containsKey('analysis'))) {
@@ -460,6 +464,7 @@ class LocalEngine {
       analysis = (parsed['analysis'] ?? '').toString();
       actionReq = parsed['action_required'] == true;
       reply = (parsed['suggested_reply'] ?? parsed['reply'] ?? '').toString();
+      chosenSlot = (parsed['chosen_slot_iso'] ?? '').toString().trim();
       if (!const ['critical', 'action_needed', 'attention', 'not_important']
           .contains(priority)) {
         priority = actionReq
@@ -510,6 +515,16 @@ class LocalEngine {
       actionReq = false;
       priority = 'not_important';
       analysis = 'Not addressed directly to $owner (CC or for another recipient) — FYI only. $analysis';
+    } else if (chosenSlot.isNotEmpty) {
+      try {
+        await bookAppointment(
+          title: subject.isNotEmpty ? subject : 'Meeting with $senderName',
+          withPerson: senderName,
+          startIso: chosenSlot,
+          source: 'ai_call',
+        );
+        analysis = 'Auto-booked appointment at $chosenSlot. $analysis';
+      } catch (_) {}
     }
 
     final latestList = await _readList(_kMessages);

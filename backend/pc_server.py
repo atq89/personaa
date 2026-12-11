@@ -439,21 +439,24 @@ def _ingest_message_locked(
     owner = str(prof.get("name", "User"))
     owner_email = str(prof.get("email", ""))
     addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
+    slots = _find_free_slots(st)
 
     ai_raw = ollama_chat(
         f"You are {owner}'s sharp executive assistant (Owner email: {owner_email or 'unknown'}).\n"
         f"Analyze this {chan} from {sname}.\n"
         f"{f'To: {to_header}' + chr(10) if to_header else ''}"
         f"{f'Cc: {cc_header}' + chr(10) if cc_header else ''}"
-        f"Subject: {subj}\nBody: {text}\n\n"
+        f"Subject: {subj}\nBody: {text}\n"
+        f"Available calendar slots today: {json.dumps(slots[:6])}\n\n"
         "Rules:\n"
         f"1. If addressed primarily to other recipients or {owner} is only CC'd without a direct ask, set action_required: false and priority: not_important.\n"
         "2. priority must be one of: critical, action_needed, attention, not_important.\n"
-        "3. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options.\n"
-        "4. suggested_reply MUST address the specific subject and propose a concrete action/solution in the message language (never generic filler).\n\n"
+        "3. If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if asking to meet without picking a time, offer 2-3 available slots in suggested_reply.\n"
+        "4. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options.\n"
+        "5. suggested_reply MUST address the specific subject and propose a concrete action/solution in the message language (Arabic or English, never generic filler).\n\n"
         'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
         '"priority":"critical|action_needed|attention|not_important",'
-        '"needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
+        '"chosen_slot_iso":"","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
     )
     parsed_ai = _extract_json(ai_raw) or {}
     priority = str(parsed_ai.get("priority") or "attention")
@@ -464,11 +467,16 @@ def _ingest_message_locked(
     reply = str(parsed_ai.get("suggested_reply") or f"Hi {sname}, regarding {subj or 'your message'}, let's confirm the next step today.")
     intent = str(parsed_ai.get("intent_type") or "general")
     needs_summary = str(parsed_ai.get("needs_summary") or text[:140])
+    chosen_slot = str(parsed_ai.get("chosen_slot_iso") or "").strip()
 
     if addressed_other:
         action_req = False
         priority = "not_important"
         analysis = f"Not addressed directly to {owner} (CC or for another recipient) — FYI only. {analysis}"
+    elif chosen_slot:
+        appt = _book_appointment(st, subj or f"Meeting with {sname}", sname, chosen_slot, source="ai_call")
+        if appt:
+            analysis = f"Auto-booked appointment at {chosen_slot}. {analysis}"
 
     row = {
         "id": _alloc_id(st),

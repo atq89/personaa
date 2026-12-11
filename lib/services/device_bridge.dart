@@ -50,7 +50,6 @@ class DeviceBridge {
         if (current['Contacts'] != true) Permission.contacts,
         if (current['Calendar'] != true) Permission.calendarFullAccess,
         if (current['Phone'] != true) Permission.phone,
-        if (current['SMS'] != true) Permission.sms,
         if (current['Location'] != true) Permission.locationWhenInUse,
         if (current['Notifications'] != true) Permission.notification,
         if (current['Nearby'] != true) ...[
