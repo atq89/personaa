@@ -15,6 +15,8 @@ class LocalEngine {
   late final EncryptedStore _store = EncryptedStore(vault);
   final NotificationService notifications = NotificationService();
   static const _kProfile = 'pa_profile';
+  static const _kIgnored = 'pa_ignored_senders';
+  static const _kSkipped = 'pa_skipped_ext';
   static const _kMessages = 'pa_messages';
   static const _kAppointments = 'pa_appointments';
   static const _kCalls = 'pa_calls';
@@ -427,6 +429,20 @@ class LocalEngine {
     String toHeader = '',
     String ccHeader = '',
   }) async {
+    final senderKeyValue = senderKey(senderName, senderAddress);
+    if (senderKeyValue.isNotEmpty && (await _ignoredKeys()).contains(senderKeyValue)) {
+      // Ignored sender: nothing is stored; callers get a throw-away message.
+      return AssistantMessage.fromJson({
+        'id': 0,
+        'channel': channel,
+        'sender_name': senderName,
+        'sender_address': senderAddress,
+        'subject': subject,
+        'body': body,
+        'status': 'archived',
+        'priority': 'not_important',
+      });
+    }
     final list = await _readList(_kMessages);
     final existing = _findDuplicate(
       list,
@@ -895,6 +911,10 @@ class LocalEngine {
       int added = 0;
       final existing = await _readList(_kMessages);
       final known = existing.map((m) => m['external_id']).toSet();
+      final skippedList = await _readList(_kSkipped);
+      known.addAll(skippedList.map((e) => e['id']));
+      final ignoredKeys = await _ignoredKeys();
+      final skippedNew = <String>[];
       // Each new email needs an AI pass, so a huge unread backlog is imported a few
       // per sync (newest first) instead of one call running for minutes.
       const maxNewPerSync = 8;
@@ -925,6 +945,11 @@ class LocalEngine {
           if (name == 'to') toHeader = h['value']?.toString() ?? toHeader;
           if (name == 'cc') ccHeader = h['value']?.toString() ?? ccHeader;
         }
+        final fromKey = senderKey(from, from);
+        if (fromKey.isNotEmpty && ignoredKeys.contains(fromKey)) {
+          skippedNew.add(id); // remembered so it is not downloaded again
+          continue;
+        }
         final snippet = (detail['snippet'] ?? subject).toString();
         await ingestMessage(
           channel: 'email',
@@ -937,6 +962,11 @@ class LocalEngine {
           ccHeader: ccHeader,
         );
         added++;
+      }
+      if (skippedNew.isNotEmpty) {
+        skippedList.addAll([for (final i in skippedNew) {'id': i}]);
+        final keep = skippedList.length > 3000 ? skippedList.sublist(skippedList.length - 3000) : skippedList;
+        await _writeList(_kSkipped, keep);
       }
       return added;
     } catch (_) {
@@ -1339,13 +1369,90 @@ class LocalEngine {
     await _writeList(_kMessages, list);
   }
 
-  /// status: 'unread' | 'done' | 'replied'
+  /// status: 'unread' | 'done' | 'replied' | 'archived'
   Future<void> setMessageStatus(int messageId, String status) async {
     final list = await _readList(_kMessages);
     for (final m in list) {
       if (m['id'] == messageId) m['status'] = status;
     }
     await _writeList(_kMessages, list);
+  }
+
+  /// action: 'done' | 'unread' | 'archived' | 'delete'
+  Future<void> bulkMessages(List<int> ids, String action) async {
+    final idSet = ids.toSet();
+    final list = await _readList(_kMessages);
+    if (action == 'delete') {
+      list.removeWhere((m) => idSet.contains(m['id']));
+    } else if (const ['done', 'unread', 'archived'].contains(action)) {
+      for (final m in list) {
+        if (idSet.contains(m['id'])) m['status'] = action;
+      }
+    } else {
+      return;
+    }
+    await _writeList(_kMessages, list);
+  }
+
+  /// The e-mail address if there is one, otherwise the lower-cased name.
+  static String senderKey(String name, String address) {
+    final re = RegExp(r"[\w.+\-']+@[\w\-]+(?:\.[\w\-]+)+");
+    for (final src in [address, name]) {
+      final m = re.firstMatch(src);
+      if (m != null) return m.group(0)!.toLowerCase();
+    }
+    final cleaned = name
+        .replaceAll(RegExp(r'<[^>]+>'), '')
+        .trim()
+        .replaceFirst(RegExp(r'^~'), '')
+        .trim()
+        .toLowerCase()
+        .replaceAll(RegExp(r'\s+'), ' ');
+    return (cleaned.isEmpty || cleaned == 'unknown') ? '' : cleaned;
+  }
+
+  Future<Set<String>> _ignoredKeys() async {
+    final list = await _readList(_kIgnored);
+    return {for (final e in list) (e['key'] ?? '').toString()};
+  }
+
+  Future<List<Map<String, dynamic>>> fetchIgnoredSenders() => _readList(_kIgnored);
+
+  /// Adds senders to the ignore list and archives what they already sent.
+  /// Returns how many existing messages were archived.
+  Future<int> ignoreSenders(List<({String name, String address})> senders) async {
+    final list = await _readList(_kIgnored);
+    final have = {for (final e in list) (e['key'] ?? '').toString()};
+    final fresh = <String>{};
+    for (final s in senders) {
+      final key = senderKey(s.name, s.address);
+      if (key.isEmpty) continue;
+      fresh.add(key);
+      if (have.add(key)) {
+        var label = s.name.replaceAll(RegExp(r'<[^>]+>'), '').trim();
+        if (label.isEmpty) label = key;
+        if (key.contains('@') && label.toLowerCase() != key) label = '$label ($key)';
+        list.add({'key': key, 'label': label});
+      }
+    }
+    await _writeList(_kIgnored, list);
+    final msgs = await _readList(_kMessages);
+    var archived = 0;
+    for (final m in msgs) {
+      if (m['status'] != 'archived' &&
+          fresh.contains(senderKey((m['sender_name'] ?? '').toString(), (m['sender_address'] ?? '').toString()))) {
+        m['status'] = 'archived';
+        archived++;
+      }
+    }
+    if (archived > 0) await _writeList(_kMessages, msgs);
+    return archived;
+  }
+
+  Future<void> removeIgnoredSender(String key) async {
+    final list = await _readList(_kIgnored);
+    list.removeWhere((e) => e['key'] == key);
+    await _writeList(_kIgnored, list);
   }
 
   Future<void> deleteAppointment(int appointmentId) async {

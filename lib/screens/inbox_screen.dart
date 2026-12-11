@@ -7,6 +7,7 @@ import '../services/api_client.dart';
 import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
+import '../services/local_engine.dart';
 import '../services/voice_assistant.dart';
 import '../widgets/ui_kit.dart';
 import 'calls_screen.dart';
@@ -39,6 +40,8 @@ class _InboxScreenState extends State<InboxScreen> {
   String? _error;
   final Set<int> _expanded = <int>{};
   final Set<int> _busy = <int>{};
+  final Set<int> _selected = <int>{};
+  bool _selectMode = false;
   final TextEditingController _searchCtrl = TextEditingController();
 
   @override
@@ -74,7 +77,9 @@ class _InboxScreenState extends State<InboxScreen> {
       }
       final list = await widget.api.fetchMessages();
       if (!mounted) return;
+      final liveIds = {for (final m in list) m.id};
       setState(() {
+        _selected.removeWhere((id) => !liveIds.contains(id));
         _messages = list;
         _notifAccessEnabled = notifOk;
         _loading = false;
@@ -227,6 +232,161 @@ class _InboxScreenState extends State<InboxScreen> {
     }
   }
 
+  // ---- Selection & bulk actions ----
+
+  void _startSelect([int? id]) => setState(() {
+        _selectMode = true;
+        if (id != null) _selected.add(id);
+      });
+
+  void _stopSelect() => setState(() {
+        _selectMode = false;
+        _selected.clear();
+      });
+
+  void _toggleSelected(int id) => setState(() {
+        if (!_selected.remove(id)) _selected.add(id);
+      });
+
+  void _toggleSelectAll() {
+    final ids = _filtered.map((m) => m.id).toSet();
+    setState(() {
+      if (ids.isNotEmpty && _selected.containsAll(ids)) {
+        _selected.clear();
+      } else {
+        _selected
+          ..clear()
+          ..addAll(ids);
+      }
+    });
+  }
+
+  Future<void> _bulk(String action) async {
+    final ids = _selected.toList();
+    if (ids.isEmpty) return;
+    if (action == 'delete') {
+      final ok = await Ui.confirm(
+        context,
+        title: AppI18n.t('Delete ${ids.length} messages?', 'حذف ${ids.length} رسالة؟'),
+        message: AppI18n.t('They are removed from Personaa only, not from WhatsApp or your mailbox.',
+            'تُحذف من بيرسونا فقط، وليس من واتساب أو بريدك.'),
+        confirmLabel: AppI18n.t('Delete', 'حذف'),
+        destructive: true,
+      );
+      if (!ok || !mounted) return;
+    }
+    try {
+      await widget.api.bulkMessages(ids, action);
+      if (!mounted) return;
+      final label = switch (action) {
+        'done' => AppI18n.t('marked done', 'تم تعليمها كمنجزة'),
+        'archived' => AppI18n.t('archived', 'تمت أرشفتها'),
+        'unread' => AppI18n.t('restored to the inbox', 'أُعيدت إلى الوارد'),
+        _ => AppI18n.t('deleted', 'تم حذفها'),
+      };
+      Ui.toast(context, '${ids.length} $label');
+      _stopSelect();
+    } catch (e) {
+      if (mounted) Ui.toast(context, Ui.err(e));
+    }
+    await _load(showSpinner: false);
+  }
+
+  /// Ignores the senders of [msgs]: existing messages go to Archived and new ones
+  /// from them are not captured any more.
+  Future<void> _ignoreSendersOf(List<AssistantMessage> msgs) async {
+    final byKey = <String, AssistantMessage>{};
+    for (final m in msgs) {
+      final k = LocalEngine.senderKey(m.senderName, m.senderAddress);
+      if (k.isNotEmpty) byKey.putIfAbsent(k, () => m);
+    }
+    if (byKey.isEmpty) {
+      Ui.toast(context, AppI18n.t('These messages have no sender to ignore.', 'لا يوجد مرسل لتجاهله.'));
+      return;
+    }
+    final names = byKey.values.map((m) => m.senderName.replaceAll(RegExp(r'<[^>]+>'), '').trim()).take(3).join('، ');
+    final extra = byKey.length > 3 ? ' +${byKey.length - 3}' : '';
+    final ok = await Ui.confirm(
+      context,
+      title: byKey.length == 1
+          ? AppI18n.t('Ignore ${byKey.values.first.senderName}?', 'تجاهل ${byKey.values.first.senderName}؟')
+          : AppI18n.t('Ignore ${byKey.length} senders?', 'تجاهل ${byKey.length} مرسلين؟'),
+      message: AppI18n.t(
+        '$names$extra: everything they already sent moves to Archived, and new messages from them are no longer captured. You can undo this under ⋮ → Ignored senders.',
+        '$names$extra: ما أرسلوه يُنقل إلى الأرشيف ولن تُلتقط رسائلهم الجديدة. يمكنك التراجع من ⋮ ← المرسلون المتجاهلون.',
+      ),
+      confirmLabel: AppI18n.t('Ignore', 'تجاهل'),
+      destructive: true,
+    );
+    if (!ok || !mounted) return;
+    try {
+      final archived = await widget.api.ignoreSenders([
+        for (final m in byKey.values) (name: m.senderName, address: m.senderAddress),
+      ]);
+      if (!mounted) return;
+      Ui.toast(
+        context,
+        AppI18n.t('Ignoring ${byKey.length} sender(s) · $archived archived', 'تم تجاهل ${byKey.length} · أُرشف $archived'),
+      );
+      _stopSelect();
+    } catch (e) {
+      if (mounted) Ui.toast(context, Ui.err(e));
+    }
+    await _load(showSpinner: false);
+  }
+
+  Future<void> _showIgnoredSenders() async {
+    List<({String key, String label})> items;
+    try {
+      items = await widget.api.fetchIgnoredSenders();
+    } catch (e) {
+      if (mounted) Ui.toast(context, Ui.err(e));
+      return;
+    }
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setLocal) => AlertDialog(
+          title: Text(AppI18n.t('Ignored senders', 'المرسلون المتجاهلون')),
+          content: SizedBox(
+            width: 420,
+            child: items.isEmpty
+                ? Text(AppI18n.t(
+                    'No ignored senders. Use ⋮ on a message, or select messages and tap the block icon.',
+                    'لا يوجد مرسلون متجاهلون. استخدم ⋮ على رسالة، أو حدّد رسائل واضغط أيقونة الحظر.'))
+                : ListView(
+                    shrinkWrap: true,
+                    children: [
+                      for (final it in items)
+                        ListTile(
+                          dense: true,
+                          contentPadding: EdgeInsets.zero,
+                          title: Text(it.label, maxLines: 2, overflow: TextOverflow.ellipsis),
+                          trailing: TextButton(
+                            onPressed: () async {
+                              try {
+                                await widget.api.removeIgnoredSender(it.key);
+                                setLocal(() => items = items.where((x) => x.key != it.key).toList());
+                              } catch (e) {
+                                if (ctx.mounted) Ui.toast(ctx, Ui.err(e));
+                              }
+                            },
+                            child: Text(AppI18n.t('Stop ignoring', 'إلغاء التجاهل')),
+                          ),
+                        ),
+                    ],
+                  ),
+          ),
+          actions: [
+            TextButton(onPressed: () => Navigator.pop(ctx), child: Text(AppI18n.t('Close', 'إغلاق'))),
+          ],
+        ),
+      ),
+    );
+  }
+
+
   Future<void> _pickAndTranscribeVoiceNote() async {
     final result = await FilePicker.platform.pickFiles(
       type: FileType.custom,
@@ -309,10 +469,15 @@ class _InboxScreenState extends State<InboxScreen> {
   List<AssistantMessage> get _filtered {
     final q = _query.trim().toLowerCase();
     return _messages.where((m) {
-      if (_priorityFilter == 'done') {
-        if (m.status == 'unread') return false;
-      } else if (_priorityFilter != 'all' && m.priority != _priorityFilter) {
-        return false;
+      if (_priorityFilter == 'archived') {
+        if (m.status != 'archived') return false;
+      } else {
+        if (m.status == 'archived') return false;
+        if (_priorityFilter == 'done') {
+          if (m.status == 'unread') return false;
+        } else if (_priorityFilter != 'all' && m.priority != _priorityFilter) {
+          return false;
+        }
       }
       if (q.isEmpty) return true;
       return '${m.senderName} ${m.subject} ${m.body} ${m.needsSummary}'.toLowerCase().contains(q);
@@ -380,37 +545,20 @@ class _InboxScreenState extends State<InboxScreen> {
     final busy = _busy.contains(m.id);
     final pColor = Ui.priorityColor(m.priority, cs);
     final done = m.status != 'unread';
+    final selected = _selected.contains(m.id);
     final preview = m.needsSummary.isNotEmpty
         ? m.needsSummary
         : (m.subject.isNotEmpty ? m.subject : m.body);
-    return Dismissible(
-      key: ValueKey('msg-${m.id}'),
-      background: Container(
-        alignment: AlignmentDirectional.centerStart,
-        padding: const EdgeInsets.symmetric(horizontal: 24),
-        color: const Color(0xFF2E7D32).withValues(alpha: 0.85),
-        child: Icon(done ? Icons.mark_email_unread : Icons.done_all, color: Colors.white),
-      ),
-      secondaryBackground: Container(
-        alignment: AlignmentDirectional.centerEnd,
-        padding: const EdgeInsets.symmetric(horizontal: 24),
-        color: cs.error,
-        child: Icon(Icons.delete_outline, color: cs.onError),
-      ),
-      confirmDismiss: (dir) async {
-        if (dir == DismissDirection.startToEnd) {
-          await _setStatus(m, done ? 'unread' : 'done');
-        } else {
-          await _delete(m);
-        }
-        return false; // the list reloads itself
-      },
-      child: Padding(
+    final content = Padding(
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 5),
         child: Card(
+          color: selected ? cs.primaryContainer.withValues(alpha: 0.55) : null,
           child: InkWell(
             borderRadius: BorderRadius.circular(18),
-            onTap: () => setState(() => expanded ? _expanded.remove(m.id) : _expanded.add(m.id)),
+            onLongPress: _selectMode ? null : () => _startSelect(m.id),
+            onTap: _selectMode
+                ? () => _toggleSelected(m.id)
+                : () => setState(() => expanded ? _expanded.remove(m.id) : _expanded.add(m.id)),
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 10, 12, 10),
               child: Column(
@@ -418,11 +566,14 @@ class _InboxScreenState extends State<InboxScreen> {
                 children: [
                   Row(
                     children: [
-                      CircleAvatar(
-                        radius: 18,
-                        backgroundColor: pColor.withValues(alpha: 0.14),
-                        child: Icon(Ui.channelIcon(m.channel), size: 18, color: pColor),
-                      ),
+                      if (_selectMode)
+                        Checkbox(value: selected, onChanged: (_) => _toggleSelected(m.id))
+                      else
+                        CircleAvatar(
+                          radius: 18,
+                          backgroundColor: pColor.withValues(alpha: 0.14),
+                          child: Icon(Ui.channelIcon(m.channel), size: 18, color: pColor),
+                        ),
                       const SizedBox(width: 10),
                       Expanded(
                         child: Column(
@@ -452,6 +603,38 @@ class _InboxScreenState extends State<InboxScreen> {
                         ],
                         child: Pill(Ui.priorityLabel(m.priority), color: pColor),
                       ),
+                      if (!_selectMode)
+                        PopupMenuButton<String>(
+                          tooltip: AppI18n.t('More', 'المزيد'),
+                          padding: EdgeInsets.zero,
+                          icon: const Icon(Icons.more_vert, size: 20),
+                          onSelected: (v) {
+                            switch (v) {
+                              case 'archive':
+                                _setStatus(m, m.status == 'archived' ? 'unread' : 'archived');
+                              case 'select':
+                                _startSelect(m.id);
+                              case 'ignore':
+                                _ignoreSendersOf([m]);
+                              case 'delete':
+                                _delete(m);
+                            }
+                          },
+                          itemBuilder: (_) => [
+                            PopupMenuItem(
+                              value: 'archive',
+                              child: Text(m.status == 'archived'
+                                  ? AppI18n.t('Move back to inbox', 'إعادة إلى الوارد')
+                                  : AppI18n.t('Archive', 'أرشفة')),
+                            ),
+                            PopupMenuItem(value: 'select', child: Text(AppI18n.t('Select', 'تحديد'))),
+                            PopupMenuItem(
+                              value: 'ignore',
+                              child: Text(AppI18n.t('Ignore this sender', 'تجاهل هذا المرسل')),
+                            ),
+                            PopupMenuItem(value: 'delete', child: Text(AppI18n.t('Delete', 'حذف'))),
+                          ],
+                        ),
                     ],
                   ),
                   if (m.subject.isNotEmpty && expanded) ...[
@@ -502,7 +685,9 @@ class _InboxScreenState extends State<InboxScreen> {
                       if (m.status == 'replied')
                         Pill(AppI18n.t('Replied', 'تم الرد'), color: const Color(0xFF2E7D32), icon: Icons.check)
                       else if (m.status == 'done')
-                        Pill(AppI18n.t('Done', 'منجز'), color: cs.outline, icon: Icons.done_all),
+                        Pill(AppI18n.t('Done', 'منجز'), color: cs.outline, icon: Icons.done_all)
+                      else if (m.status == 'archived')
+                        Pill(AppI18n.t('Archived', 'مؤرشف'), color: cs.outline, icon: Icons.archive_outlined),
                       const Spacer(),
                       if (busy)
                         const Padding(
@@ -531,7 +716,31 @@ class _InboxScreenState extends State<InboxScreen> {
             ),
           ),
         ),
+      );
+    if (_selectMode) return content;
+    return Dismissible(
+      key: ValueKey('msg-${m.id}'),
+      background: Container(
+        alignment: AlignmentDirectional.centerStart,
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        color: const Color(0xFF2E7D32).withValues(alpha: 0.85),
+        child: Icon(done ? Icons.mark_email_unread : Icons.done_all, color: Colors.white),
       ),
+      secondaryBackground: Container(
+        alignment: AlignmentDirectional.centerEnd,
+        padding: const EdgeInsets.symmetric(horizontal: 24),
+        color: cs.error,
+        child: Icon(Icons.delete_outline, color: cs.onError),
+      ),
+      confirmDismiss: (dir) async {
+        if (dir == DismissDirection.startToEnd) {
+          await _setStatus(m, done ? 'unread' : 'done');
+        } else {
+          await _delete(m);
+        }
+        return false; // the list reloads itself
+      },
+      child: content,
     );
   }
 
@@ -553,7 +762,8 @@ class _InboxScreenState extends State<InboxScreen> {
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-              child: TextField(
+              child: Row(children: [
+                Expanded(child: TextField(
                 controller: _searchCtrl,
                 onChanged: (v) => setState(() => _query = v),
                 decoration: InputDecoration(
@@ -573,7 +783,26 @@ class _InboxScreenState extends State<InboxScreen> {
                           },
                         ),
                 ),
-              ),
+              )),
+                PopupMenuButton<String>(
+                  tooltip: AppI18n.t('More', 'المزيد'),
+                  icon: const Icon(Icons.more_vert),
+                  onSelected: (v) {
+                    if (v == 'select') _startSelect();
+                    if (v == 'ignored') _showIgnoredSenders();
+                  },
+                  itemBuilder: (_) => [
+                    PopupMenuItem(
+                      value: 'select',
+                      child: Text(AppI18n.t('Select messages', 'تحديد رسائل')),
+                    ),
+                    PopupMenuItem(
+                      value: 'ignored',
+                      child: Text(AppI18n.t('Ignored senders', 'المرسلون المتجاهلون')),
+                    ),
+                  ],
+                ),
+              ]),
             ),
           ),
           SliverToBoxAdapter(
@@ -584,12 +813,13 @@ class _InboxScreenState extends State<InboxScreen> {
                 padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                 children: [
                   for (final opt in [
-                    ('all', AppI18n.t('All', 'الكل'), _messages.length),
+                    ('all', AppI18n.t('All', 'الكل'), _messages.where((m) => m.status != 'archived').length),
                     ('critical', Ui.priorityLabel('critical'), counts['critical']!),
                     ('action_needed', Ui.priorityLabel('action_needed'), counts['action_needed']!),
                     ('attention', Ui.priorityLabel('attention'), counts['attention']!),
                     ('not_important', Ui.priorityLabel('not_important'), counts['not_important']!),
-                    ('done', AppI18n.t('Done', 'منجز'), _messages.where((m) => m.status != 'unread').length),
+                    ('done', AppI18n.t('Done', 'منجز'), _messages.where((m) => m.status == 'done' || m.status == 'replied').length),
+                    ('archived', AppI18n.t('Archived', 'الأرشيف'), _messages.where((m) => m.status == 'archived').length),
                   ])
                     Padding(
                       padding: const EdgeInsetsDirectional.only(end: 8),
@@ -635,6 +865,71 @@ class _InboxScreenState extends State<InboxScreen> {
     );
   }
 
+  Widget _selectionBar() {
+    final cs = Theme.of(context).colorScheme;
+    final visible = _filtered;
+    final allSelected = visible.isNotEmpty && _selected.containsAll(visible.map((m) => m.id));
+    final none = _selected.isEmpty;
+    final inArchive = _priorityFilter == 'archived';
+    List<AssistantMessage> chosen() => _messages.where((m) => _selected.contains(m.id)).toList();
+    const dense = VisualDensity.compact;
+    return Material(
+      elevation: 6,
+      color: cs.surfaceContainerHigh,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 4, vertical: 2),
+        child: Row(
+          children: [
+            IconButton(
+              visualDensity: dense,
+              tooltip: AppI18n.t('Cancel selection', 'إلغاء التحديد'),
+              icon: const Icon(Icons.close),
+              onPressed: _stopSelect,
+            ),
+            Expanded(
+              child: Text(
+                AppI18n.t('${_selected.length} selected', '${_selected.length} محدد'),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(fontWeight: FontWeight.w600),
+              ),
+            ),
+            IconButton(
+              visualDensity: dense,
+              tooltip: allSelected ? AppI18n.t('Deselect all', 'إلغاء تحديد الكل') : AppI18n.t('Select all (${visible.length})', 'تحديد الكل (${visible.length})'),
+              icon: Icon(allSelected ? Icons.deselect : Icons.select_all),
+              onPressed: visible.isEmpty ? null : _toggleSelectAll,
+            ),
+            IconButton(
+              visualDensity: dense,
+              tooltip: AppI18n.t('Mark done', 'تعليم كمنجز'),
+              icon: const Icon(Icons.done_all),
+              onPressed: none ? null : () => _bulk('done'),
+            ),
+            IconButton(
+              visualDensity: dense,
+              tooltip: inArchive ? AppI18n.t('Move back to inbox', 'إعادة إلى الوارد') : AppI18n.t('Archive', 'أرشفة'),
+              icon: Icon(inArchive ? Icons.unarchive_outlined : Icons.archive_outlined),
+              onPressed: none ? null : () => _bulk(inArchive ? 'unread' : 'archived'),
+            ),
+            IconButton(
+              visualDensity: dense,
+              tooltip: AppI18n.t('Ignore these senders', 'تجاهل هؤلاء المرسلين'),
+              icon: const Icon(Icons.block),
+              onPressed: none ? null : () => _ignoreSendersOf(chosen()),
+            ),
+            IconButton(
+              visualDensity: dense,
+              tooltip: AppI18n.t('Delete', 'حذف'),
+              icon: Icon(Icons.delete_outline, color: none ? null : cs.error),
+              onPressed: none ? null : () => _bulk('delete'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return Column(
@@ -666,6 +961,7 @@ class _InboxScreenState extends State<InboxScreen> {
               ? CallsScreen(api: widget.api, device: widget.device, sync: widget.sync)
               : _messagesView(),
         ),
+        if (_view == 'messages' && _selectMode) _selectionBar(),
       ],
     );
   }

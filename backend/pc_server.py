@@ -629,6 +629,31 @@ def _is_addressed_to_other(to_header: str, cc_header: str, body: str, owner_name
     return False
 
 
+def _sender_key(name: str, addr: str) -> str:
+    """Stable key for "ignore this sender": the e-mail address if there is one, else the name."""
+    for src in (addr, name):
+        m = re.search(r"[\w.+\-']+@[\w\-]+(?:\.[\w\-]+)+", src or "")
+        if m:
+            return m.group(0).lower()
+    cleaned = re.sub(r"<[^>]+>", "", name or "").strip().lstrip("~").strip().lower()
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    return "" if cleaned in ("", "unknown") else cleaned
+
+
+def _ignored_keys(st: dict[str, Any]) -> set[str]:
+    return {str(x.get("key", "")) for x in st.get("ignored_senders", []) if isinstance(x, dict)}
+
+
+def _remember_skipped(st: dict[str, Any], ext_ids: list[str]) -> None:
+    """Remembers ignored e-mails so later syncs do not download them again."""
+    if not ext_ids:
+        return
+    lst = st.setdefault("skipped_ext_ids", [])
+    lst.extend(i for i in ext_ids if i)
+    if len(lst) > 3000:
+        del lst[: len(lst) - 3000]
+
+
 def _ingest_message_locked(
     st: dict[str, Any],
     *,
@@ -642,6 +667,16 @@ def _ingest_message_locked(
     cc_header: str = "",
     use_ai: bool = True,
 ) -> dict[str, Any]:
+    skey = _sender_key(sname, saddr)
+    if skey and skey in _ignored_keys(st):
+        # Ignored sender: nothing is stored; callers get a throw-away row.
+        return {
+            "id": 0, "ignored": True, "channel": chan, "sender_name": sname, "sender_address": saddr,
+            "subject": subj, "body": text, "received_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "analysis": "", "suggested_reply": "", "action_required": 0, "priority": "not_important",
+            "status": "archived", "external_id": ext_id, "intent_type": "general",
+            "needs_summary": "", "transcript": "",
+        }
     nkey = _norm_key(chan, sname, text)
     chan_l, sender_l = chan.strip().lower(), sname.strip().lower()
 
@@ -820,7 +855,8 @@ def _imap_tuples(data: Any) -> list[tuple[bytes, bytes]]:
 
 
 def _imap_collect(
-    host: str, port: int, user: str, pwd: str, window: int, known_ids: set[Any], deadline: float
+    host: str, port: int, user: str, pwd: str, window: int, known_ids: set[Any], deadline: float,
+    ignored: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     """Mail-server part of an IMAP sync; runs WITHOUT STATE_LOCK.
 
@@ -838,18 +874,25 @@ def _imap_collect(
         recent = ids[-window:]
 
         ext_by_num: dict[bytes, tuple[str, str]] = {}
+        skip_nums: set[bytes] = set()
         for i in range(0, len(recent), 200):
             chunk = recent[i:i + 200]
-            typ, md = mail.fetch(b",".join(chunk), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            typ, md = mail.fetch(b",".join(chunk), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID FROM)])")
             if typ != "OK":
                 continue
             for num, raw in _imap_tuples(md):
                 hdr = email.message_from_bytes(raw)
+                if ignored:
+                    hfrom = _decode_mime_header(hdr.get("From"))
+                    if _sender_key(hfrom, parseaddr(hfrom)[1]) in ignored:
+                        skip_nums.add(num)
                 msg_id = _decode_mime_header(hdr.get("Message-ID")) or f"{user}:{num.decode(errors='ignore')}"
                 ext_by_num[num] = (f"imap:{msg_id}", msg_id)
 
         todo: list[bytes] = []
         for num in reversed(recent):  # newest first
+            if num in skip_nums:
+                continue
             ext = ext_by_num.get(num)
             if ext is None:
                 ext = (f"imap:{user}:{num.decode(errors='ignore')}", f"{user}:{num.decode(errors='ignore')}")
@@ -895,6 +938,7 @@ def _ingest_email_batch_locked(st: dict[str, Any], rows: list[dict[str, Any]], t
     the rest are stored straight away so a big mailbox never stalls one request."""
     ids_before = {m.get("id") for m in st["messages"]}
     added = ai_used = 0
+    skipped: list[str] = []
     for r in rows:
         use_ai = ai_used < IMAP_MAX_NEW_PER_SYNC and (time.time() - t0) < IMAP_AI_BUDGET_S
         row = _ingest_message_locked(
@@ -909,12 +953,16 @@ def _ingest_email_batch_locked(st: dict[str, Any], rows: list[dict[str, Any]], t
             cc_header=r["cc_h"],
             use_ai=use_ai,
         )
+        if row.get("ignored"):
+            skipped.append(r["ext_id"])
+            continue
         if r.get("msg_id"):
             row["message_id_header"] = r["msg_id"]
         if row.get("id") not in ids_before:
             added += 1
             if use_ai:
                 ai_used += 1
+    _remember_skipped(st, skipped)
     return added, ai_used
 
 
@@ -934,7 +982,8 @@ def _sync_imap_locked(st: dict[str, Any], limit: int = 50) -> tuple[int, str]:
         window = max(1, min(int(limit), IMAP_WINDOW_MAX))
         known = {m.get("external_id") for m in st["messages"]}
         rows, total, left = _run_unlocked(
-            st, _imap_collect, host, port, user, pwd, window, known, t0 + IMAP_FETCH_BUDGET_S
+            st, _imap_collect, host, port, user, pwd, window, known, t0 + IMAP_FETCH_BUDGET_S,
+            _ignored_keys(st),
         )
         if total == 0:
             return 0, "Connected cleanly (0 unread emails)."
@@ -1017,7 +1066,7 @@ def _sync_gmail_locked(st: dict[str, Any], token: str, limit: int = 100) -> tupl
     t0 = time.time()
     try:
         window = max(1, min(int(limit), IMAP_WINDOW_MAX))
-        known = {m.get("external_id") for m in st["messages"]}
+        known = {m.get("external_id") for m in st["messages"]} | set(st.get("skipped_ext_ids", []))
         rows, left = _run_unlocked(st, _gmail_collect, token, known, window, t0 + IMAP_FETCH_BUDGET_S)
         added, ai_used = _ingest_email_batch_locked(st, rows, t0)
         msg = f"Synced {added} new unread Gmail emails."
@@ -1289,6 +1338,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, list(reversed(st["messages"])))
             elif path == "/calls":
                 self._send_json(200, list(reversed(st["calls"])))
+            elif path == "/ignored-senders":
+                self._send_json(200, st.get("ignored_senders", []))
             elif path == "/appointments":
                 self._send_json(200, sorted(st["appointments"], key=lambda a: a.get("start_iso", "")))
             elif path == "/goals":
@@ -1351,7 +1402,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                         if "priority" in body and body["priority"] in ("critical", "action_needed", "attention", "not_important"):
                             m["priority"] = body["priority"]
                             m["action_required"] = 1 if body["priority"] in ("critical", "action_needed") else 0
-                        if "status" in body and body["status"] in ("unread", "done", "replied"):
+                        if "status" in body and body["status"] in ("unread", "done", "replied", "archived"):
                             m["status"] = body["status"]
                         _save_state(st)
                         self._send_json(200, m)
@@ -1475,6 +1526,64 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             st = _load_state()
             owner = str(st["profile"].get("name", "User"))
+
+            if path == "/messages/bulk":
+                ids = {int(i) for i in (body.get("ids") or []) if str(i).lstrip("-").isdigit()}
+                action = str(body.get("action", ""))
+                if action not in ("done", "unread", "archived", "delete"):
+                    self._send_json(400, {"error": "action must be done, unread, archived or delete"})
+                    return
+                changed = 0
+                if action == "delete":
+                    before = len(st["messages"])
+                    st["messages"] = [m for m in st["messages"] if m.get("id") not in ids]
+                    changed = before - len(st["messages"])
+                else:
+                    for m in st["messages"]:
+                        if m.get("id") in ids:
+                            m["status"] = action
+                            changed += 1
+                _save_state(st)
+                self._send_json(200, {"changed": changed})
+                return
+
+            if path == "/ignored-senders":
+                items = body.get("senders")
+                if not isinstance(items, list):
+                    items = [body]
+                lst = st.setdefault("ignored_senders", [])
+                have = {str(x.get("key")) for x in lst}
+                new_keys: set[str] = set()
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    name = str(it.get("sender_name", ""))
+                    addr = str(it.get("sender_address", ""))
+                    key = _sender_key(name, addr)
+                    if not key:
+                        continue
+                    new_keys.add(key)
+                    if key not in have:
+                        label = re.sub(r"<[^>]+>", "", name).strip() or key
+                        if "@" in key and label.lower() != key:
+                            label = f"{label} ({key})"
+                        lst.append({"key": key, "label": label})
+                        have.add(key)
+                archived = 0
+                for m in st["messages"]:
+                    if m.get("status") != "archived" and _sender_key(str(m.get("sender_name", "")), str(m.get("sender_address", ""))) in new_keys:
+                        m["status"] = "archived"
+                        archived += 1
+                _save_state(st)
+                self._send_json(200, {"ok": True, "archived": archived, "ignored": len(new_keys)})
+                return
+
+            if path == "/ignored-senders/remove":
+                key = str(body.get("key", ""))
+                st["ignored_senders"] = [x for x in st.get("ignored_senders", []) if str(x.get("key")) != key]
+                _save_state(st)
+                self._send_json(200, {"ok": True})
+                return
 
             if path == "/messages/ingest":
                 row = _ingest_message_locked(

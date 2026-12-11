@@ -778,7 +778,7 @@ class ApiClient {
     if (res.statusCode != 200) _fail('Delete message', res);
   }
 
-  /// status: 'unread' | 'done' | 'replied'
+  /// status: 'unread' | 'done' | 'replied' | 'archived'
   Future<void> setMessageStatus(int messageId, String status) async {
     if (isStandalone) return local.setMessageStatus(messageId, status);
     final res = await http
@@ -789,6 +789,70 @@ class ApiClient {
         )
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) _fail('Update message', res);
+  }
+
+  /// Applies [action] ('done' | 'unread' | 'archived' | 'delete') to many messages in one call.
+  Future<void> bulkMessages(List<int> ids, String action) async {
+    if (ids.isEmpty) return;
+    if (isStandalone) return local.bulkMessages(ids, action);
+    final res = await http
+        .post(
+          Uri.parse('$_base/messages/bulk'),
+          headers: _headers,
+          body: jsonEncode({'ids': ids, 'action': action}),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (res.statusCode != 200) _fail('Update messages', res);
+  }
+
+  /// Ignores these senders: their existing messages are archived and new ones are
+  /// not captured. Returns how many existing messages were archived.
+  Future<int> ignoreSenders(List<({String name, String address})> senders) async {
+    if (senders.isEmpty) return 0;
+    if (isStandalone) return local.ignoreSenders(senders);
+    final res = await http
+        .post(
+          Uri.parse('$_base/ignored-senders'),
+          headers: _headers,
+          body: jsonEncode({
+            'senders': [
+              for (final s in senders) {'sender_name': s.name, 'sender_address': s.address}
+            ],
+          }),
+        )
+        .timeout(const Duration(seconds: 30));
+    if (res.statusCode != 200) _fail('Ignore sender', res);
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    return (data['archived'] as num?)?.toInt() ?? 0;
+  }
+
+  Future<List<({String key, String label})>> fetchIgnoredSenders() async {
+    List<dynamic> raw;
+    if (isStandalone) {
+      raw = await local.fetchIgnoredSenders();
+    } else {
+      final res = await http
+          .get(Uri.parse('$_base/ignored-senders'), headers: _headers)
+          .timeout(const Duration(seconds: 15));
+      if (res.statusCode != 200) _fail('Load ignored senders', res);
+      raw = jsonDecode(res.body) as List<dynamic>;
+    }
+    return [
+      for (final e in raw)
+        if (e is Map) (key: (e['key'] ?? '').toString(), label: (e['label'] ?? e['key'] ?? '').toString())
+    ];
+  }
+
+  Future<void> removeIgnoredSender(String key) async {
+    if (isStandalone) return local.removeIgnoredSender(key);
+    final res = await http
+        .post(
+          Uri.parse('$_base/ignored-senders/remove'),
+          headers: _headers,
+          body: jsonEncode({'key': key}),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) _fail('Remove ignored sender', res);
   }
 
   Future<void> deleteAppointment(int appointmentId) async {

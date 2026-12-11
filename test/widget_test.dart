@@ -264,4 +264,45 @@ void main() {
     await engine.deleteMessage(m.id);
     expect(await engine.fetchMessages(), isEmpty);
   });
+  test('Sender keys, bulk message actions and ignored senders', () async {
+    expect(LocalEngine.senderKey('Ali Hassan <Ali@Corp.com>', ''), 'ali@corp.com');
+    expect(LocalEngine.senderKey('~Omar  Z', '+966500000001'), 'omar z');
+    expect(LocalEngine.senderKey('Unknown', ''), '');
+
+    SharedPreferences.setMockInitialValues({});
+    final engine = LocalEngine();
+    final promo = await engine.ingestMessage(
+      channel: 'email',
+      senderName: 'Promo <promo@spam.com>',
+      senderAddress: 'promo@spam.com',
+      subject: 'Sale',
+      body: 'buy now',
+    );
+    final omar = await engine.ingestMessage(
+      channel: 'sms',
+      senderName: 'Omar',
+      senderAddress: '+966500000001',
+      subject: '',
+      body: 'hello there',
+    );
+    await engine.bulkMessages([promo.id, omar.id], 'done');
+    expect((await engine.fetchMessages()).every((m) => m.status == 'done'), isTrue);
+
+    final archived = await engine.ignoreSenders([(name: 'Promo <promo@spam.com>', address: 'promo@spam.com')]);
+    expect(archived, 1);
+    final again = await engine.ingestMessage(
+      channel: 'email',
+      senderName: 'Promo <promo@spam.com>',
+      senderAddress: 'promo@spam.com',
+      subject: 'More',
+      body: 'another offer',
+    );
+    expect(again.id, 0);
+    expect((await engine.fetchMessages()).length, 2);
+
+    await engine.removeIgnoredSender('promo@spam.com');
+    expect(await engine.fetchIgnoredSenders(), isEmpty);
+    await engine.bulkMessages([promo.id], 'delete');
+    expect((await engine.fetchMessages()).length, 1);
+  });
 }
