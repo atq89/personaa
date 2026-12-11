@@ -230,7 +230,7 @@ class ApiClient {
     if (isStandalone) return local.fetchMessages();
     final res = await http
         .get(Uri.parse('$_base/messages'), headers: _headers)
-        .timeout(const Duration(seconds: 12));
+        .timeout(const Duration(seconds: 30));
     if (res.statusCode != 200) {
       _fail('Load messages', res);
     }
@@ -666,13 +666,13 @@ class ApiClient {
           headers: _headers,
           body: jsonEncode({'access_token': accessToken}),
         )
-        .timeout(const Duration(seconds: 45));
+        .timeout(const Duration(seconds: 150));
     if (res.statusCode != 200) return 0;
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     return (data['synced'] ?? 0) as int;
   }
 
-  Future<Map<String, dynamic>> syncEmailImap({int limit = 50}) async {
+  Future<Map<String, dynamic>> syncEmailImap({int limit = 200}) async {
     if (isStandalone) {
       return {
         'ok': false,
@@ -687,7 +687,7 @@ class ApiClient {
             headers: _headers,
             body: jsonEncode({'limit': limit}),
           )
-          .timeout(const Duration(seconds: 90));
+          .timeout(const Duration(seconds: 150));
       if (res.statusCode != 200) {
         return {'ok': false, 'synced': 0, 'detail': describeHttpError('Email sync', res.statusCode)};
       }

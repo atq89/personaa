@@ -52,7 +52,13 @@ STATE_LOCK = threading.Lock()
 TTS_LOCK = threading.Lock()
 MAX_MESSAGES = 1500
 MAX_CALLS = 800
-IMAP_MAX_NEW_PER_SYNC = 6
+IMAP_MAX_NEW_PER_SYNC = 6      # emails per sync that get a full AI analysis
+IMAP_WINDOW_MAX = 300          # only the newest N unread emails are considered per sync
+IMAP_FETCH_BUDGET_S = 45       # stop downloading bodies after this many seconds; the rest follows next sync
+IMAP_AI_BUDGET_S = 60          # after this many seconds remaining emails are stored without an AI pass
+IMAP_TIMEOUT_S = 25            # socket timeout for the mail server
+_IMAP_BUSY = threading.Lock()
+_GMAIL_BUSY = threading.Lock()
 
 KOKORO_VOICES = [
     {"id": "af_heart", "label": "Heart (Warm Female)"},
@@ -267,6 +273,23 @@ def ollama_chat_unlocked(st: dict[str, Any], prompt: str, timeout: int = 55) -> 
     STATE_LOCK.release()
     try:
         return ollama_chat(prompt, timeout)
+    finally:
+        STATE_LOCK.acquire()
+        fresh = _load_state()
+        st.clear()
+        st.update(fresh)
+
+
+def _run_unlocked(st: dict[str, Any], fn: Any, *args: Any) -> Any:
+    """Runs slow network work WITHOUT holding STATE_LOCK (caller must hold it).
+
+    Saves `st`, releases the lock for `fn(*args)`, then re-acquires it and refreshes
+    `st` in place, so Inbox/Calendar requests never wait behind a mail download.
+    """
+    _save_state(st)
+    STATE_LOCK.release()
+    try:
+        return fn(*args)
     finally:
         STATE_LOCK.acquire()
         fresh = _load_state()
@@ -617,19 +640,34 @@ def _ingest_message_locked(
     ext_id: str = "",
     to_header: str = "",
     cc_header: str = "",
+    use_ai: bool = True,
 ) -> dict[str, Any]:
     nkey = _norm_key(chan, sname, text)
-    for m in st["messages"]:
-        if (ext_id and m.get("external_id") == ext_id) or _norm_key(
-            m.get("channel", ""), m.get("sender_name", ""), m.get("body", "")
-        ) == nkey:
-            return m
+    chan_l, sender_l = chan.strip().lower(), sname.strip().lower()
+
+    def _find_dupe() -> dict[str, Any] | None:
+        # Channel and sender are compared first: normalising every stored body is slow
+        # once a mailbox backlog has been imported.
+        for m in st["messages"]:
+            if ext_id and m.get("external_id") == ext_id:
+                return m
+            if (
+                str(m.get("channel", "")).strip().lower() == chan_l
+                and str(m.get("sender_name", "")).strip().lower() == sender_l
+                and _norm_key(m.get("channel", ""), m.get("sender_name", ""), m.get("body", "")) == nkey
+            ):
+                return m
+        return None
+
+    found = _find_dupe()
+    if found is not None:
+        return found
 
     prof = st["profile"]
     owner = str(prof.get("name", "User"))
     owner_email = str(prof.get("email", ""))
     addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
-    slots = _find_free_slots(st, days=3)
+    slots = _find_free_slots(st, days=3) if use_ai else []
     is_msg_ar = bool(re.search(r"[\u0600-\u06FF]", f"{subj} {text}"))
     clean_person = re.sub(r"<[^>]+>", "", sname).lstrip("~").strip()
     has_person_name = bool(clean_person) and not re.fullmatch(r"[\+\d\s\-()]+", clean_person) and clean_person.lower() != "unknown"
@@ -648,7 +686,7 @@ def _ingest_message_locked(
         )
     )
 
-    ai_raw = ollama_chat_unlocked(
+    ai_raw = None if not use_ai else ollama_chat_unlocked(
         st,
         f"You are {owner}'s sharp executive assistant (Owner email: {owner_email or 'unknown'}).\n"
         f"Analyze this {chan} from {sname}.\n"
@@ -667,11 +705,9 @@ def _ingest_message_locked(
         '"chosen_slot_iso":"","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
     )
     # Another request may have stored the same message while the AI was busy.
-    for m in st["messages"]:
-        if (ext_id and m.get("external_id") == ext_id) or _norm_key(
-            m.get("channel", ""), m.get("sender_name", ""), m.get("body", "")
-        ) == nkey:
-            return m
+    found = _find_dupe()
+    if found is not None:
+        return found
     parsed_ai = _extract_json(ai_raw) or {}
     priority = str(parsed_ai.get("priority") or "attention")
     if priority not in ("critical", "action_needed", "attention", "not_important"):
@@ -772,6 +808,116 @@ def _extract_email_body(msg: email.message.Message) -> str:
     return ""
 
 
+def _imap_tuples(data: Any) -> list[tuple[bytes, bytes]]:
+    """(sequence number, raw bytes) pairs from an imaplib FETCH response."""
+    out: list[tuple[bytes, bytes]] = []
+    for item in data or []:
+        if isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], (bytes, bytearray)):
+            head = bytes(item[0]).split()
+            if head:
+                out.append((head[0], bytes(item[1])))
+    return out
+
+
+def _imap_collect(
+    host: str, port: int, user: str, pwd: str, window: int, known_ids: set[Any], deadline: float
+) -> tuple[list[dict[str, Any]], int, int]:
+    """Mail-server part of an IMAP sync; runs WITHOUT STATE_LOCK.
+
+    Returns (new emails newest-first, unread total, candidates still not downloaded).
+    Already-imported emails are recognised from their Message-ID header alone (a few
+    hundred bytes each) instead of downloading every body again.
+    """
+    with imaplib.IMAP4_SSL(host, port, timeout=IMAP_TIMEOUT_S) as mail:
+        mail.login(user, pwd)
+        mail.select("INBOX", readonly=True)
+        typ, data = mail.search(None, "UNSEEN")
+        if typ != "OK" or not data or not data[0]:
+            return [], 0, 0
+        ids = data[0].split()
+        recent = ids[-window:]
+
+        ext_by_num: dict[bytes, tuple[str, str]] = {}
+        for i in range(0, len(recent), 200):
+            chunk = recent[i:i + 200]
+            typ, md = mail.fetch(b",".join(chunk), "(BODY.PEEK[HEADER.FIELDS (MESSAGE-ID)])")
+            if typ != "OK":
+                continue
+            for num, raw in _imap_tuples(md):
+                hdr = email.message_from_bytes(raw)
+                msg_id = _decode_mime_header(hdr.get("Message-ID")) or f"{user}:{num.decode(errors='ignore')}"
+                ext_by_num[num] = (f"imap:{msg_id}", msg_id)
+
+        todo: list[bytes] = []
+        for num in reversed(recent):  # newest first
+            ext = ext_by_num.get(num)
+            if ext is None:
+                ext = (f"imap:{user}:{num.decode(errors='ignore')}", f"{user}:{num.decode(errors='ignore')}")
+                ext_by_num[num] = ext
+            if ext[0] not in known_ids:
+                todo.append(num)
+
+        rows: list[dict[str, Any]] = []
+        for i in range(0, len(todo), 10):
+            if time.time() > deadline:
+                break
+            chunk = todo[i:i + 10]
+            # First 40 KB only: enough for headers and the text part, skips huge attachments.
+            typ, md = mail.fetch(b",".join(chunk), "(BODY.PEEK[]<0.40000>)")
+            if typ != "OK":
+                continue
+            got = dict(_imap_tuples(md))
+            for num in chunk:
+                raw = got.get(num)
+                if not raw:
+                    continue
+                msg = email.message_from_bytes(raw)
+                ext_id, msg_id = ext_by_num[num]
+                frm = _decode_mime_header(msg.get("From")) or "Unknown"
+                _, frm_addr = parseaddr(frm)
+                subj = _decode_mime_header(msg.get("Subject")) or "(No subject)"
+                body_text = _extract_email_body(msg) or subj
+                rows.append({
+                    "ext_id": ext_id,
+                    "msg_id": msg_id,
+                    "frm": frm,
+                    "frm_addr": frm_addr or frm,
+                    "subj": subj,
+                    "text": body_text[:4000],
+                    "to_h": _decode_mime_header(msg.get("To")),
+                    "cc_h": _decode_mime_header(msg.get("Cc")),
+                })
+        return rows, len(ids), len(todo) - len(rows)
+
+
+def _ingest_email_batch_locked(st: dict[str, Any], rows: list[dict[str, Any]], t0: float) -> tuple[int, int]:
+    """Stores downloaded emails newest-first. Only the first few get a (slow) AI pass;
+    the rest are stored straight away so a big mailbox never stalls one request."""
+    ids_before = {m.get("id") for m in st["messages"]}
+    added = ai_used = 0
+    for r in rows:
+        use_ai = ai_used < IMAP_MAX_NEW_PER_SYNC and (time.time() - t0) < IMAP_AI_BUDGET_S
+        row = _ingest_message_locked(
+            st,
+            chan="email",
+            sname=r["frm"],
+            saddr=r["frm_addr"],
+            subj=r["subj"],
+            text=r["text"],
+            ext_id=r["ext_id"],
+            to_header=r["to_h"],
+            cc_header=r["cc_h"],
+            use_ai=use_ai,
+        )
+        if r.get("msg_id"):
+            row["message_id_header"] = r["msg_id"]
+        if row.get("id") not in ids_before:
+            added += 1
+            if use_ai:
+                ai_used += 1
+    return added, ai_used
+
+
 def _sync_imap_locked(st: dict[str, Any], limit: int = 50) -> tuple[int, str]:
     sec = st.get("email_secrets") or {}
     host = str(sec.get("imap_host", "")).strip()
@@ -780,56 +926,112 @@ def _sync_imap_locked(st: dict[str, Any], limit: int = 50) -> tuple[int, str]:
     pwd = str(sec.get("app_password", "")).strip()
     if not (host and user and pwd):
         return 0, "IMAP email not configured."
+    if not _IMAP_BUSY.acquire(blocking=False):
+        return 0, "An email sync is already running; it will finish on its own."
 
-    added = 0
+    t0 = time.time()
     try:
-        with imaplib.IMAP4_SSL(host, port) as mail:
-            mail.login(user, pwd)
-            mail.select("INBOX", readonly=True)
-            typ, data = mail.search(None, "UNSEEN")
-            if typ != "OK" or not data or not data[0]:
-                return 0, "Connected cleanly (0 unread emails)."
-            ids = data[0].split()
-            existing_ids = {m.get("external_id") for m in st["messages"]}
-            pending_more = False
-            for msg_num in reversed(ids[-limit:]):
-                if added >= IMAP_MAX_NEW_PER_SYNC:
-                    # Each new email needs an AI pass; leave the rest for the next sync
-                    # so one call never runs for many minutes.
-                    pending_more = True
-                    break
-                _, msg_data = mail.fetch(msg_num, "(BODY.PEEK[])")
-                if not msg_data or not isinstance(msg_data[0], tuple):
-                    continue
-                msg = email.message_from_bytes(msg_data[0][1])
-                msg_id = _decode_mime_header(msg.get("Message-ID")) or f"{user}:{msg_num.decode(errors='ignore')}"
-                ext_id = f"imap:{msg_id}"
-                if ext_id in existing_ids:
-                    continue
-                frm = _decode_mime_header(msg.get("From")) or "Unknown"
-                _, frm_addr = parseaddr(frm)
-                subj = _decode_mime_header(msg.get("Subject")) or "(No subject)"
-                to_h = _decode_mime_header(msg.get("To"))
-                cc_h = _decode_mime_header(msg.get("Cc"))
-                body_text = _extract_email_body(msg) or subj
-                row = _ingest_message_locked(
-                    st,
-                    chan="email",
-                    sname=frm,
-                    saddr=frm_addr or frm,
-                    subj=subj,
-                    text=body_text[:4000],
-                    ext_id=ext_id,
-                    to_header=to_h,
-                    cc_header=cc_h,
-                )
-                row["message_id_header"] = msg_id
-                existing_ids.add(ext_id)
-                added += 1
-        more = " More will follow on the next sync." if pending_more else ""
-        return added, f"Synced {added} unread emails via IMAP.{more}"
+        window = max(1, min(int(limit), IMAP_WINDOW_MAX))
+        known = {m.get("external_id") for m in st["messages"]}
+        rows, total, left = _run_unlocked(
+            st, _imap_collect, host, port, user, pwd, window, known, t0 + IMAP_FETCH_BUDGET_S
+        )
+        if total == 0:
+            return 0, "Connected cleanly (0 unread emails)."
+        added, ai_used = _ingest_email_batch_locked(st, rows, t0)
+        parts = [f"Synced {added} new unread emails via IMAP ({total} unread in the mailbox"]
+        parts.append(f", newest {window} checked)." if total > window else ").")
+        if ai_used < added:
+            parts.append(f" {added - ai_used} stored without AI analysis to keep the sync fast.")
+        if left > 0:
+            parts.append(f" {left} more will follow on the next sync.")
+        return added, "".join(parts)
     except Exception as exc:
         return 0, f"IMAP error: {exc}"
+    finally:
+        _IMAP_BUSY.release()
+
+
+def _gmail_get(url: str, token: str, timeout: float) -> dict[str, Any]:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float) -> tuple[list[dict[str, Any]], int]:
+    """Gmail API part of a sync; runs WITHOUT STATE_LOCK. Returns (new emails newest-first, not downloaded)."""
+    ids: list[str] = []
+    page = ""
+    while len(ids) < window:
+        url = (
+            "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread"
+            f"&maxResults={min(100, window - len(ids))}"
+        )
+        if page:
+            url += "&pageToken=" + urllib.parse.quote(page)
+        data = _gmail_get(url, token, 15)
+        ids += [str(i.get("id", "")) for i in (data.get("messages") or []) if i.get("id")]
+        page = str(data.get("nextPageToken") or "")
+        if not page:
+            break
+    todo = [i for i in ids if i not in known_ids]
+
+    def one(mid: str) -> dict[str, Any] | None:
+        try:
+            detail = _gmail_get(
+                f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}"
+                "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc",
+                token,
+                15,
+            )
+        except Exception:
+            return None
+        frm, subj, to_h, cc_h = "Unknown", "(No subject)", "", ""
+        for h in (detail.get("payload") or {}).get("headers") or []:
+            hn = str(h.get("name", "")).lower()
+            if hn == "from":
+                frm = str(h.get("value", frm))
+            elif hn == "subject":
+                subj = str(h.get("value", subj))
+            elif hn == "to":
+                to_h = str(h.get("value", to_h))
+            elif hn == "cc":
+                cc_h = str(h.get("value", cc_h))
+        return {
+            "ext_id": mid, "msg_id": "", "frm": frm, "frm_addr": frm, "subj": subj,
+            "text": str(detail.get("snippet") or subj), "to_h": to_h, "cc_h": cc_h,
+        }
+
+    rows: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for i in range(0, len(todo), 12):
+            if time.time() > deadline:
+                break
+            rows += [r for r in pool.map(one, todo[i:i + 12]) if r]
+    return rows, len(todo) - len(rows)
+
+
+def _sync_gmail_locked(st: dict[str, Any], token: str, limit: int = 100) -> tuple[int, str]:
+    if not _GMAIL_BUSY.acquire(blocking=False):
+        return 0, "A Gmail sync is already running; it will finish on its own."
+    t0 = time.time()
+    try:
+        window = max(1, min(int(limit), IMAP_WINDOW_MAX))
+        known = {m.get("external_id") for m in st["messages"]}
+        rows, left = _run_unlocked(st, _gmail_collect, token, known, window, t0 + IMAP_FETCH_BUDGET_S)
+        added, ai_used = _ingest_email_batch_locked(st, rows, t0)
+        msg = f"Synced {added} new unread Gmail emails."
+        if ai_used < added:
+            msg += f" {added - ai_used} stored without AI analysis to keep the sync fast."
+        if left > 0:
+            msg += f" {left} more will follow on the next sync."
+        return added, msg
+    except urllib.error.HTTPError as exc:
+        return 0, f"Gmail error: HTTP {exc.code}" + (" (sign in to Google again)" if exc.code in (401, 403) else "")
+    except Exception as exc:
+        return 0, f"Gmail error: {exc}"
+    finally:
+        _GMAIL_BUSY.release()
 
 
 def _send_smtp_email(st: dict[str, Any], to_addr: str, subject: str, body: str, in_reply_to: str = "") -> tuple[bool, str]:
@@ -1678,55 +1880,13 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 if not token:
                     self._send_json(200, {"synced": 0})
                     return
-                added = 0
                 try:
-                    req = urllib.request.Request(
-                        "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=25",
-                        headers={"Authorization": f"Bearer {token}"},
-                    )
-                    with urllib.request.urlopen(req, timeout=12) as resp:
-                        msgs = json.loads(resp.read().decode("utf-8")).get("messages", [])
-                    existing_ids = {m.get("external_id") for m in st["messages"]}
-                    for item in msgs:
-                        mid = str(item.get("id", ""))
-                        if not mid or mid in existing_ids:
-                            continue
-                        dreq = urllib.request.Request(
-                            f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}"
-                            "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc",
-                            headers={"Authorization": f"Bearer {token}"},
-                        )
-                        with urllib.request.urlopen(dreq, timeout=10) as dresp:
-                            detail = json.loads(dresp.read().decode("utf-8"))
-                        headers = (detail.get("payload") or {}).get("headers") or []
-                        frm, subj, to_h, cc_h = "Unknown", "(No subject)", "", ""
-                        for h in headers:
-                            hn = str(h.get("name", "")).lower()
-                            if hn == "from":
-                                frm = str(h.get("value", frm))
-                            elif hn == "subject":
-                                subj = str(h.get("value", subj))
-                            elif hn == "to":
-                                to_h = str(h.get("value", to_h))
-                            elif hn == "cc":
-                                cc_h = str(h.get("value", cc_h))
-                        snippet = str(detail.get("snippet") or subj)
-                        _ingest_message_locked(
-                            st,
-                            chan="email",
-                            sname=frm,
-                            saddr=frm,
-                            subj=subj,
-                            text=snippet,
-                            ext_id=mid,
-                            to_header=to_h,
-                            cc_header=cc_h,
-                        )
-                        added += 1
-                    _save_state(st)
-                except Exception:
-                    pass
-                self._send_json(200, {"synced": added})
+                    glimit = int(body.get("limit", 100) or 100)
+                except (TypeError, ValueError):
+                    glimit = 100
+                added, detail = _sync_gmail_locked(st, token, limit=glimit)
+                _save_state(st)
+                self._send_json(200, {"synced": added, "detail": detail})
                 return
 
         self._send_json(404, {"error": f"Unknown POST: {path}"})

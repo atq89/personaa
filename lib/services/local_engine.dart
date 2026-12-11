@@ -885,7 +885,7 @@ class LocalEngine {
       final listResp = await http
           .get(
             Uri.parse(
-              'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=25',
+              'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=100',
             ),
             headers: {'Authorization': 'Bearer $accessToken'},
           )
@@ -894,9 +894,14 @@ class LocalEngine {
       final msgs = (jsonDecode(listResp.body) as Map)['messages'] as List? ?? [];
       int added = 0;
       final existing = await _readList(_kMessages);
+      final known = existing.map((m) => m['external_id']).toSet();
+      // Each new email needs an AI pass, so a huge unread backlog is imported a few
+      // per sync (newest first) instead of one call running for minutes.
+      const maxNewPerSync = 8;
       for (final item in msgs) {
+        if (added >= maxNewPerSync) break;
         final id = (item as Map)['id']?.toString() ?? '';
-        if (id.isEmpty || existing.any((m) => m['external_id'] == id)) continue;
+        if (id.isEmpty || known.contains(id)) continue;
         final dResp = await http
             .get(
               Uri.parse(

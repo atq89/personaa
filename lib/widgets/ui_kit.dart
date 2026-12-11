@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:material_ui/material_ui.dart';
 import '../services/app_i18n.dart';
 
@@ -85,7 +87,15 @@ class Ui {
   }
 
   /// Strips "Exception: " so errors read like sentences.
-  static String err(Object e) => e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
+  static String err(Object e) {
+    if (e is TimeoutException) {
+      return AppI18n.t(
+        'The PC Server took too long to answer. It may be busy syncing a large mailbox — tap Retry in a moment.',
+        'خادم الكمبيوتر تأخر في الرد. ربما يزامن بريداً كبيراً — اضغط إعادة المحاولة بعد قليل.',
+      );
+    }
+    return e.toString().replaceFirst(RegExp(r'^Exception:\s*'), '');
+  }
 
   // ---- Messages ----
 
