@@ -565,6 +565,23 @@ def _ingest_message_locked(
     owner_email = str(prof.get("email", ""))
     addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
     slots = _find_free_slots(st)
+    is_msg_ar = bool(re.search(r"[\u0600-\u06FF]", f"{subj} {text}"))
+    clean_person = re.sub(r"<[^>]+>", "", sname).lstrip("~").strip()
+    has_person_name = bool(clean_person) and not re.fullmatch(r"[\+\d\s\-()]+", clean_person) and clean_person.lower() != "unknown"
+    lang_rule = (
+        (
+            f'The incoming message is in ARABIC. "suggested_reply" MUST be written 100% in polite Arabic, '
+            f'starting with a warm Arabic greeting addressing "{clean_person}" (e.g. "السلام عليكم {clean_person}،" or "أهلاً {clean_person}،").'
+            if has_person_name
+            else 'The incoming message is in ARABIC. "suggested_reply" MUST be written 100% in polite Arabic starting with "السلام عليكم ورحمة الله،".'
+        )
+        if is_msg_ar
+        else (
+            f'The incoming message is in ENGLISH. "suggested_reply" MUST be written in polite English starting with "Hi {clean_person},".'
+            if has_person_name
+            else 'The incoming message is in ENGLISH. "suggested_reply" MUST be written in polite English starting with "Hello,".'
+        )
+    )
 
     ai_raw = ollama_chat(
         f"You are {owner}'s sharp executive assistant (Owner email: {owner_email or 'unknown'}).\n"
@@ -578,7 +595,7 @@ def _ingest_message_locked(
         "2. priority must be one of: critical, action_needed, attention, not_important.\n"
         "3. If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if asking to meet without picking a time, offer 2-3 available slots in suggested_reply.\n"
         "4. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options.\n"
-        "5. suggested_reply MUST address the specific subject and propose a concrete action/solution in the message language (Arabic or English, never generic filler).\n\n"
+        f"5. {lang_rule} Never write generic filler.\n\n"
         'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
         '"priority":"critical|action_needed|attention|not_important",'
         '"chosen_slot_iso":"","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
@@ -589,7 +606,12 @@ def _ingest_message_locked(
         priority = "action_needed"
     action_req = bool(parsed_ai.get("action_required", priority in ("critical", "action_needed")))
     analysis = str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}")
-    reply = str(parsed_ai.get("suggested_reply") or f"Hi {sname}, regarding {subj or 'your message'}, let's confirm the next step today.")
+    fallback_greeting = (
+        (f"السلام عليكم {clean_person}، بخصوص {subj or 'رسالتك'}: تم استلام رسالتك وسنؤكد الخطوة القادمة اليوم." if has_person_name else f"السلام عليكم ورحمة الله، بخصوص {subj or 'رسالتك'}: تم استلام رسالتك وسنؤكد الخطوة القادمة اليوم.")
+        if is_msg_ar
+        else (f"Hi {clean_person}, regarding {subj or 'your message'}, let's confirm the next step today." if has_person_name else f"Hello, regarding {subj or 'your message'}, let's confirm the next step today.")
+    )
+    reply = str(parsed_ai.get("suggested_reply") or fallback_greeting)
     intent = str(parsed_ai.get("intent_type") or "general")
     needs_summary = str(parsed_ai.get("needs_summary") or text[:140])
     chosen_slot = str(parsed_ai.get("chosen_slot_iso") or "").strip()

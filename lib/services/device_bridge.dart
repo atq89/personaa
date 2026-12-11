@@ -201,9 +201,12 @@ class DeviceBridge {
         .replaceAll(RegExp(r'[\u200E\u200F\u202A-\u202E\u2066-\u2069]'), '')
         .trim();
     var digits = cleaned.replaceAll(RegExp(r'\D'), '');
-    if (digits.length < 7) return '';
+    if (digits.length < 9 || digits.length > 15) return '';
     if (cleaned.startsWith('+')) return digits;
-    if (digits.startsWith('00')) return digits.substring(2);
+    if (digits.startsWith('00')) {
+      final stripped = digits.substring(2);
+      return (stripped.length >= 9 && stripped.length <= 15) ? stripped : '';
+    }
     if (digits.startsWith('0') && defaultCountryCode.isNotEmpty) {
       return '$defaultCountryCode${digits.substring(1)}';
     }
@@ -237,7 +240,7 @@ class DeviceBridge {
       for (final candidate in [senderName, address]) {
         final k = candidate.replaceFirst(RegExp(r'^~'), '').trim().toLowerCase();
         if (k.isNotEmpty && map[k] != null && map[k]!.isNotEmpty) {
-          return map[k];
+          return _normalizeDigits(map[k]!);
         }
       }
     } catch (_) {}
@@ -249,7 +252,7 @@ class DeviceBridge {
     String senderName, {
     String defaultCountryCode = '966',
   }) async {
-    final phoneRx = RegExp(r'(?:\+|00)?\d[\d\s\-()]{6,16}\d');
+    final phoneRx = RegExp(r'(?:\+|00|0)\d[\d\s\-()]{7,15}\d|\b5\d{8}\b');
     for (final src in [address, senderName]) {
       if (src.contains('@')) continue;
       final cleanSrc = src
@@ -265,15 +268,12 @@ class DeviceBridge {
       }
     }
 
-    final cached = await _getRememberedPhone(senderName, address);
-    if (cached != null) return cached;
-
     try {
       final contacts = await loadContacts();
       final queries = <String>{
         senderName.replaceFirst(RegExp(r'^~'), '').trim().toLowerCase(),
         address.replaceFirst(RegExp(r'^~'), '').trim().toLowerCase(),
-      }..removeWhere((q) => q.isEmpty);
+      }..removeWhere((q) => q.isEmpty || RegExp(r'^\+?\d+$').hasMatch(q));
       for (final c in contacts) {
         final name = c.displayName.trim().toLowerCase();
         if (name.isEmpty) continue;
@@ -291,6 +291,9 @@ class DeviceBridge {
         }
       }
     } catch (_) {}
+
+    final cached = await _getRememberedPhone(senderName, address);
+    if (cached != null && cached.isNotEmpty) return cached;
     return null;
   }
 

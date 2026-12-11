@@ -424,6 +424,22 @@ class LocalEngine {
     );
 
     final freeSlots = await findFreeSlots();
+    final isMsgAr = detectLanguage('$subject $body') == 'ar';
+    final cleanPerson = senderName
+        .replaceAll(RegExp(r'<[^>]+>'), '')
+        .replaceFirst(RegExp(r'^~'), '')
+        .trim();
+    final hasPersonName = cleanPerson.isNotEmpty &&
+        !RegExp(r'^[\+\d\s\-()]+$').hasMatch(cleanPerson) &&
+        cleanPerson.toLowerCase() != 'unknown';
+    final langRule = isMsgAr
+        ? (hasPersonName
+            ? 'The incoming message is in ARABIC. "suggested_reply" MUST be written 100% in polite Arabic, starting with a warm Arabic greeting addressing "$cleanPerson" (e.g. "السلام عليكم $cleanPerson،" or "أهلاً $cleanPerson،").'
+            : 'The incoming message is in ARABIC. "suggested_reply" MUST be written 100% in polite Arabic, starting with "السلام عليكم ورحمة الله،".')
+        : (hasPersonName
+            ? 'The incoming message is in ENGLISH. "suggested_reply" MUST be written in polite English, starting with a greeting addressing "$cleanPerson" (e.g. "Hi $cleanPerson,").'
+            : 'The incoming message is in ENGLISH. "suggested_reply" MUST be written in polite English starting with "Hello,".');
+
     final prompt =
         'You are $owner\'s sharp executive assistant (Owner email: ${ownerEmail.isEmpty ? "unknown" : ownerEmail}).\n'
         'Analyze this $channel message deeply.\n'
@@ -440,7 +456,7 @@ class LocalEngine {
         '"attention" (worth keeping an eye on, follow-up soon), or "not_important" (FYI, CC-only, newsletters, addressed to others).\n'
         '3. If the sender confirms/requests a specific free slot from the list, set "chosen_slot_iso" to that exact slot; otherwise set "chosen_slot_iso": "" and if they asked for a meeting, offer 2-3 free slots in "suggested_reply".\n'
         '4. "analysis" MUST cite specific subject details, diagnosis/impact, and 2 concrete proposed solutions or options.\n'
-        '5. "suggested_reply" MUST directly address the exact subject and propose a concrete solution/date/answer in the same language as the message (Arabic or English). Never write generic filler like "I will review and get back to you".\n\n'
+        '5. $langRule Never write generic filler.\n\n'
         'Return ONLY valid JSON with keys: '
         '"intent_type" ("meeting_request"|"problem_reported"|"response_needed"|"info_delivered"|"general"), '
         '"priority" ("critical"|"action_needed"|"attention"|"not_important"), '
@@ -507,8 +523,12 @@ class LocalEngine {
           ? 'Regarding "$topic" from $senderName: Options: (1) Confirm scope/status and assign an owner, or (2) Schedule a quick alignment slot.'
           : 'Informational update from $senderName on "$topic". No immediate action required.';
       reply = isAr
-          ? 'أهلاً $senderName، بخصوص "$topic": تم استلام التفاصيل. أقترح أن نؤكد الخطوة التنفيذية اليوم أو ننسق موعداً سريعاً لحسمها.'
-          : 'Hi $senderName, regarding "$topic": I reviewed your note. Would you prefer we proceed directly with the proposed next step or align on a 15-min call today?';
+          ? (hasPersonName
+              ? 'السلام عليكم $cleanPerson، بخصوص "$topic": تم استلام رسالتك وسنؤكد الخطوة التنفيذية اليوم.'
+              : 'السلام عليكم ورحمة الله، بخصوص "$topic": تم استلام رسالتك وسنؤكد الخطوة التنفيذية اليوم.')
+          : (hasPersonName
+              ? 'Hi $cleanPerson, regarding "$topic": I reviewed your note. Would you prefer we proceed directly or align on a 15-min call today?'
+              : 'Hello, regarding "$topic": I reviewed your note. Would you prefer we proceed directly or align on a 15-min call today?');
     }
 
     if (addressedToOther) {

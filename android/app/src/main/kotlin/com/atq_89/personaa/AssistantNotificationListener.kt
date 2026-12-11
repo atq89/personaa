@@ -56,15 +56,23 @@ class AssistantNotificationListener : NotificationListenerService() {
                 candidates.add(cleanBidi(b.getCharSequence("sender")?.toString()))
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                     val person = b.getParcelable<android.app.Person>("sender_person")
-                    person?.uri?.let { candidates.add(cleanBidi(it)) }
+                    person?.uri?.let { uri ->
+                        // Only extract tel: URIs; ignore content:// contact lookup IDs
+                        if (uri.startsWith("tel:", ignoreCase = true)) {
+                            candidates.add(cleanBidi(uri.substring(4)))
+                        }
+                    }
                     person?.name?.let { candidates.add(cleanBidi(it.toString())) }
                 }
             }
         }
-        val phoneRx = Regex("(?:\\+|00)?\\d[\\d\\s\\-()]{6,16}\\d")
+        val phoneRx = Regex("(?:\\+|00|0)\\d[\\d\\s\\-()]{7,15}\\d")
         for (c in candidates) {
             val m = phoneRx.find(c)
-            if (m != null) return m.value.trim()
+            if (m != null) {
+                val digits = m.value.replace(Regex("\\D"), "")
+                if (digits.length in 9..15) return m.value.trim()
+            }
         }
         return fallbackTitle
     }

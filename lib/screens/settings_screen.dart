@@ -4,6 +4,7 @@ import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:url_launcher/url_launcher.dart';
 import '../services/api_client.dart';
 import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
@@ -653,6 +654,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   );
                 },
               ),
+            ActionChip(
+              avatar: const Icon(Icons.vpn_key, size: 16),
+              label: Text(AppI18n.t('Get Gmail 16-Char App Password', 'إنشاء كلمة مرور تطبيقات Gmail')),
+              onPressed: () async {
+                final uri = Uri.parse('https://myaccount.google.com/apppasswords');
+                await launchUrl(uri, mode: LaunchMode.externalApplication);
+              },
+            ),
           ],
         ),
         TextField(
