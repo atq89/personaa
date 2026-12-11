@@ -1,6 +1,7 @@
 package com.atq_89.personaa
 
 import android.app.Activity
+import android.app.role.RoleManager
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
@@ -9,6 +10,9 @@ import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
 import android.telephony.SmsManager
+import com.google.mlkit.vision.barcode.common.Barcode
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -20,6 +24,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private val voiceChannelName = "personal_assistant/voice"
     private val speechChannelName = "personal_assistant/speech"
     private val reqSpeechCode = 9402
+    private val reqScreeningRoleCode = 9403
+    private var pendingRoleResult: MethodChannel.Result? = null
 
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -67,31 +73,98 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "personaa_tts")
     }
 
-    private fun playAudioFile(path: String) {
+    /** Returns false (instead of crashing the app) when the audio cannot be played. */
+    private fun playAudioFile(path: String): Boolean {
         stopPlayback()
         val file = File(path)
-        if (!file.exists()) return
+        if (!file.exists()) return false
         val player = MediaPlayer()
         mediaPlayer = player
-        player.setDataSource(path)
-        player.setOnCompletionListener { mp ->
-            try {
-                mp.release()
-            } catch (_: Exception) {
+        return try {
+            player.setDataSource(path)
+            player.setOnCompletionListener { mp ->
+                try {
+                    mp.release()
+                } catch (_: Exception) {
+                }
+                if (mediaPlayer === mp) mediaPlayer = null
+                file.delete()
             }
-            if (mediaPlayer === mp) mediaPlayer = null
-            file.delete()
-        }
-        player.setOnErrorListener { mp, _, _ ->
-            try {
-                mp.release()
-            } catch (_: Exception) {
+            player.setOnErrorListener { mp, _, _ ->
+                try {
+                    mp.release()
+                } catch (_: Exception) {
+                }
+                if (mediaPlayer === mp) mediaPlayer = null
+                file.delete()
+                true
             }
-            if (mediaPlayer === mp) mediaPlayer = null
+            player.prepare()
+            player.start()
             true
+        } catch (_: Exception) {
+            try {
+                player.release()
+            } catch (_: Exception) {
+            }
+            if (mediaPlayer === player) mediaPlayer = null
+            file.delete()
+            false
         }
-        player.prepare()
-        player.start()
+    }
+
+    /** Opens Google's code scanner and returns the QR text ("" if cancelled). */
+    private fun scanQrCode(result: MethodChannel.Result) {
+        try {
+            val options = GmsBarcodeScannerOptions.Builder()
+                .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                .build()
+            GmsBarcodeScanning.getClient(this, options)
+                .startScan()
+                .addOnSuccessListener { barcode -> result.success(barcode.rawValue ?: "") }
+                .addOnCanceledListener { result.success("") }
+                .addOnFailureListener { e -> result.error("scan_failed", e.message ?: "Scanner unavailable", null) }
+        } catch (e: Exception) {
+            result.error("scan_failed", e.message ?: "Scanner unavailable", null)
+        }
+    }
+
+    private fun isCallScreeningRoleHeld(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
+        val rm = getSystemService(RoleManager::class.java) ?: return false
+        return rm.isRoleAvailable(RoleManager.ROLE_CALL_SCREENING) &&
+            rm.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)
+    }
+
+    private fun requestCallScreeningRole(result: MethodChannel.Result) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            result.success(false)
+            return
+        }
+        val rm = getSystemService(RoleManager::class.java)
+        if (rm == null || !rm.isRoleAvailable(RoleManager.ROLE_CALL_SCREENING)) {
+            result.success(false)
+            return
+        }
+        if (rm.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)) {
+            result.success(true)
+            return
+        }
+        if (pendingRoleResult != null) {
+            result.success(false)
+            return
+        }
+        try {
+            pendingRoleResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(
+                rm.createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING),
+                reqScreeningRoleCode
+            )
+        } catch (_: Exception) {
+            pendingRoleResult = null
+            result.success(false)
+        }
     }
 
     private fun isNotificationAccessEnabled(): Boolean {
@@ -160,6 +233,12 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == reqScreeningRoleCode) {
+            val res = pendingRoleResult
+            pendingRoleResult = null
+            res?.success(isCallScreeningRoleHeld())
+            return
+        }
         if (requestCode == reqSpeechCode) {
             val res = pendingSpeechResult
             pendingSpeechResult = null
@@ -197,19 +276,42 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         result.success(isNotificationAccessEnabled())
                     }
                     "openNotificationAccessSettings" -> {
-                        startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
-                        result.success(true)
+                        try {
+                            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
                     }
                     "openAppDetailsSettings" -> {
-                        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-                            data = Uri.fromParts("package", packageName, null)
+                        try {
+                            val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                                data = Uri.fromParts("package", packageName, null)
+                            }
+                            startActivity(intent)
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
                         }
-                        startActivity(intent)
-                        result.success(true)
+                    }
+                    "scanQrCode" -> {
+                        scanQrCode(result)
+                    }
+                    "isCallScreeningRoleHeld" -> {
+                        result.success(isCallScreeningRoleHeld())
+                    }
+                    "requestCallScreeningRole" -> {
+                        requestCallScreeningRole(result)
                     }
                     "openApp" -> {
                         val name = call.argument<String>("name") ?: ""
-                        result.success(openInstalledApp(name))
+                        result.success(
+                            try {
+                                openInstalledApp(name)
+                            } catch (_: Exception) {
+                                false
+                            }
+                        )
                     }
                     "sendSms" -> {
                         val phone = call.argument<String>("phone") ?: ""
@@ -247,8 +349,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     }
                     "playFile" -> {
                         val path = call.argument<String>("path") ?: ""
-                        if (path.isNotBlank()) playAudioFile(path)
-                        result.success(true)
+                        result.success(path.isNotBlank() && playAudioFile(path))
                     }
                     "stop" -> {
                         stopPlayback()

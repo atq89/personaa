@@ -26,6 +26,7 @@ import secrets
 import shutil
 import smtplib
 import subprocess
+import sys
 import threading
 import time
 from typing import Any
@@ -40,12 +41,18 @@ PORT = int(os.environ.get("PA_PORT", "8787"))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:8b")
 ENABLE_TUNNEL = os.environ.get("PA_NO_TUNNEL", "") != "1"
+SHOW_PAIR_QR = os.environ.get("PA_PAIR_QR", "1") != "0"  # set PA_PAIR_QR=0 to turn the QR off
 REMOTE_URL = ""
+_BANNER_DONE = False
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
 STATE_PATH = DATA_DIR / "personaa_state.json"
 TOKEN_PATH = DATA_DIR / "api_token.txt"
 STATE_LOCK = threading.Lock()
+TTS_LOCK = threading.Lock()
+MAX_MESSAGES = 1500
+MAX_CALLS = 800
+IMAP_MAX_NEW_PER_SYNC = 6
 
 KOKORO_VOICES = [
     {"id": "af_heart", "label": "Heart (Warm Female)"},
@@ -142,6 +149,8 @@ def _load_state() -> dict[str, Any]:
         return st
     try:
         st = json.loads(STATE_PATH.read_text(encoding="utf-8"))
+        if not isinstance(st, dict):
+            raise json.JSONDecodeError("state is not an object", "", 0)
         base = _default_state()
         for k, v in st.items():
             if k == "profile" and isinstance(v, dict):
@@ -152,12 +161,26 @@ def _load_state() -> dict[str, Any]:
                 base[k] = v
         return base
     except (json.JSONDecodeError, OSError):
+        # Keep the damaged file for recovery instead of silently overwriting it.
+        try:
+            backup = STATE_PATH.with_name(f"personaa_state.corrupt-{int(time.time())}.json")
+            shutil.copy2(STATE_PATH, backup)
+            print(f"[warn] State file was unreadable; a copy was kept at {backup}")
+        except OSError:
+            pass
         return _default_state()
 
 
 def _save_state(st: dict[str, Any]) -> None:
+    """Atomic write (temp file + replace) so a crash never leaves half a JSON file."""
     DATA_DIR.mkdir(parents=True, exist_ok=True)
-    STATE_PATH.write_text(json.dumps(st, ensure_ascii=False, indent=2), encoding="utf-8")
+    for key, cap in (("messages", MAX_MESSAGES), ("calls", MAX_CALLS)):
+        items = st.get(key)
+        if isinstance(items, list) and len(items) > cap:
+            del items[: len(items) - cap]
+    tmp = STATE_PATH.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(st, ensure_ascii=False, indent=1), encoding="utf-8")
+    os.replace(tmp, STATE_PATH)
 
 
 def _alloc_id(st: dict[str, Any]) -> int:
@@ -189,30 +212,66 @@ def _pick_ollama_model() -> str:
     return OLLAMA_MODEL
 
 
+_NO_THINK_UNSUPPORTED: set[str] = set()
+
+
 def ollama_chat(prompt: str, timeout: int = 55) -> str | None:
     model = _pick_ollama_model()
-    payload = json.dumps({
+    body: dict[str, Any] = {
         "model": model,
         "messages": [{"role": "user", "content": prompt}],
         "stream": False,
-        "options": {"temperature": 0.3},
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        f"{OLLAMA_URL}/api/chat",
-        data=payload,
-        headers={"Content-Type": "application/json"},
-        method="POST",
-    )
+        # Ollama's default 2-4k context silently cuts long prompts (and their
+        # instructions); 8k fits the assistant context comfortably.
+        "options": {"temperature": 0.3, "num_ctx": 8192},
+    }
+    # Qwen3/R1-style models "think" for a long time by default; the assistant
+    # needs short answers, so ask them not to (falls back if unsupported).
+    lower = model.lower()
+    if any(t in lower for t in ("qwen3", "deepseek-r1", "gpt-oss", "magistral")) and model not in _NO_THINK_UNSUPPORTED:
+        body["think"] = False
+    for attempt in range(2):
+        req = urllib.request.Request(
+            f"{OLLAMA_URL}/api/chat",
+            data=json.dumps(body).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+                msg = data.get("message", {})
+                text = (msg.get("content") or data.get("response") or "").strip()
+                # Strip optional <think>...</think> blocks if a reasoning model emits them
+                text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
+                return text or None
+        except urllib.error.HTTPError as exc:
+            if exc.code == 400 and "think" in body and attempt == 0:
+                _NO_THINK_UNSUPPORTED.add(model)
+                body.pop("think", None)
+                continue
+            return None
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+            return None
+    return None
+
+
+def ollama_chat_unlocked(st: dict[str, Any], prompt: str, timeout: int = 55) -> str | None:
+    """Runs the (slow) LLM call WITHOUT holding STATE_LOCK.
+
+    Caller must hold STATE_LOCK. Pending changes in `st` are saved first; after
+    the call the lock is re-acquired and `st` is refreshed in place from disk, so
+    other requests (inbox refresh, calendar) never wait a minute behind the AI.
+    """
+    _save_state(st)
+    STATE_LOCK.release()
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            msg = data.get("message", {})
-            text = (msg.get("content") or data.get("response") or "").strip()
-            # Strip optional <think>...</think> blocks if a reasoning model emits them
-            text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
-            return text or None
-    except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
-        return None
+        return ollama_chat(prompt, timeout)
+    finally:
+        STATE_LOCK.acquire()
+        fresh = _load_state()
+        st.clear()
+        st.update(fresh)
 
 
 def _extract_json(raw: str | None) -> dict[str, Any] | None:
@@ -366,16 +425,17 @@ def synthesize_kokoro_wav(text: str, voice: str = "af_heart") -> bytes | None:
 
     pause = np.zeros(int(24000 * 0.12), dtype="float32")
     out_parts = []
-    for lang, seg in segments:
-        part = (
-            _synth_piper_ar_segment(seg, sf, np, target_sr=24000)
-            if lang == "ar"
-            else _synth_kokoro_segment(seg, voice, np)
-        )
-        if part is not None and len(part) > 0:
-            if out_parts:
-                out_parts.append(pause)
-            out_parts.append(part)
+    with TTS_LOCK:  # the Kokoro/Piper models are not thread-safe
+        for lang, seg in segments:
+            part = (
+                _synth_piper_ar_segment(seg, sf, np, target_sr=24000)
+                if lang == "ar"
+                else _synth_kokoro_segment(seg, voice, np)
+            )
+            if part is not None and len(part) > 0:
+                if out_parts:
+                    out_parts.append(pause)
+                out_parts.append(part)
 
     if not out_parts:
         return None
@@ -441,8 +501,11 @@ def _judge_goal_alignment(st: dict[str, Any], query: str) -> str:
 
 def _is_in_sleep_hours(dt: datetime, sleep_start: str, sleep_end: str) -> bool:
     def to_mins(hhmm: str) -> int:
-        parts = hhmm.split(":")
-        return int(parts[0]) * 60 + int(parts[1]) if len(parts) == 2 else 0
+        try:
+            parts = str(hhmm).strip().split(":")
+            return (int(parts[0]) * 60 + int(parts[1])) % 1440 if len(parts) == 2 else 0
+        except ValueError:
+            return 0
 
     s_m = to_mins(sleep_start)
     e_m = to_mins(sleep_end)
@@ -452,14 +515,14 @@ def _is_in_sleep_hours(dt: datetime, sleep_start: str, sleep_end: str) -> bool:
     return cur_m >= s_m or cur_m < e_m
 
 
-def _find_free_slots(st: dict[str, Any]) -> list[str]:
+def _find_free_slots(st: dict[str, Any], days: int = 1) -> list[str]:
     prof = st.get("profile", {})
     s_start = str(prof.get("sleep_start", "23:00"))
     s_end = str(prof.get("sleep_end", "07:00"))
     appts = st.get("appointments", [])
     now = datetime.now()
     cursor = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    day_end = cursor + timedelta(days=1)
+    day_end = cursor + timedelta(days=max(1, days))
     slots: list[str] = []
     while cursor < day_end:
         slot_end = cursor + timedelta(minutes=30)
@@ -480,12 +543,14 @@ def _find_free_slots(st: dict[str, Any]) -> list[str]:
     return slots
 
 
-def _book_appointment(st: dict[str, Any], title: str, with_person: str, start_iso: str, source: str = "ai_call") -> dict[str, Any] | None:
+def _book_appointment(
+    st: dict[str, Any], title: str, with_person: str, start_iso: str, source: str = "ai_call", duration_minutes: int = 30
+) -> dict[str, Any] | None:
     try:
         start_dt = datetime.fromisoformat(start_iso)
     except ValueError:
         return None
-    end_dt = start_dt + timedelta(minutes=30)
+    end_dt = start_dt + timedelta(minutes=max(5, min(int(duration_minutes or 30), 600)))
     prof = st.get("profile", {})
     if _is_in_sleep_hours(start_dt, str(prof.get("sleep_start", "23:00")), str(prof.get("sleep_end", "07:00"))):
         return None
@@ -564,7 +629,7 @@ def _ingest_message_locked(
     owner = str(prof.get("name", "User"))
     owner_email = str(prof.get("email", ""))
     addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
-    slots = _find_free_slots(st)
+    slots = _find_free_slots(st, days=3)
     is_msg_ar = bool(re.search(r"[\u0600-\u06FF]", f"{subj} {text}"))
     clean_person = re.sub(r"<[^>]+>", "", sname).lstrip("~").strip()
     has_person_name = bool(clean_person) and not re.fullmatch(r"[\+\d\s\-()]+", clean_person) and clean_person.lower() != "unknown"
@@ -583,13 +648,14 @@ def _ingest_message_locked(
         )
     )
 
-    ai_raw = ollama_chat(
+    ai_raw = ollama_chat_unlocked(
+        st,
         f"You are {owner}'s sharp executive assistant (Owner email: {owner_email or 'unknown'}).\n"
         f"Analyze this {chan} from {sname}.\n"
         f"{f'To: {to_header}' + chr(10) if to_header else ''}"
         f"{f'Cc: {cc_header}' + chr(10) if cc_header else ''}"
         f"Subject: {subj}\nBody: {text}\n"
-        f"Available calendar slots today: {json.dumps(slots[:6])}\n\n"
+        f"Available calendar slots (next days, local time): {json.dumps(slots[:8])}\n\n"
         "Rules:\n"
         f"1. If addressed primarily to other recipients or {owner} is only CC'd without a direct ask, set action_required: false and priority: not_important.\n"
         "2. priority must be one of: critical, action_needed, attention, not_important.\n"
@@ -600,11 +666,18 @@ def _ingest_message_locked(
         '"priority":"critical|action_needed|attention|not_important",'
         '"chosen_slot_iso":"","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
     )
+    # Another request may have stored the same message while the AI was busy.
+    for m in st["messages"]:
+        if (ext_id and m.get("external_id") == ext_id) or _norm_key(
+            m.get("channel", ""), m.get("sender_name", ""), m.get("body", "")
+        ) == nkey:
+            return m
     parsed_ai = _extract_json(ai_raw) or {}
     priority = str(parsed_ai.get("priority") or "attention")
     if priority not in ("critical", "action_needed", "attention", "not_important"):
         priority = "action_needed"
-    action_req = bool(parsed_ai.get("action_required", priority in ("critical", "action_needed")))
+    raw_action = parsed_ai.get("action_required", priority in ("critical", "action_needed"))
+    action_req = raw_action is True or str(raw_action).strip().lower() in ("true", "1", "yes")
     analysis = str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}")
     fallback_greeting = (
         (f"السلام عليكم {clean_person}، بخصوص {subj or 'رسالتك'}: تم استلام رسالتك وسنؤكد الخطوة القادمة اليوم." if has_person_name else f"السلام عليكم ورحمة الله، بخصوص {subj or 'رسالتك'}: تم استلام رسالتك وسنؤكد الخطوة القادمة اليوم.")
@@ -652,12 +725,28 @@ def _decode_mime_header(val: Any) -> str:
     if not val:
         return ""
     parts: list[str] = []
-    for chunk, enc in decode_header(str(val)):
+    try:
+        decoded = decode_header(str(val))
+    except Exception:
+        return str(val).strip()
+    for chunk, enc in decoded:
         if isinstance(chunk, bytes):
-            parts.append(chunk.decode(enc or "utf-8", errors="replace"))
+            parts.append(_safe_decode(chunk, enc))
         else:
             parts.append(str(chunk))
     return "".join(parts).strip()
+
+
+def _safe_decode(raw: bytes, charset: str | None) -> str:
+    """Decodes with the declared charset, tolerating bogus names like 'unknown-8bit'."""
+    for cs in (charset, "utf-8", "cp1256", "latin-1"):
+        if not cs:
+            continue
+        try:
+            return raw.decode(cs, errors="replace")
+        except (LookupError, TypeError):
+            continue
+    return raw.decode("utf-8", errors="replace")
 
 
 def _extract_email_body(msg: email.message.Message) -> str:
@@ -668,20 +757,18 @@ def _extract_email_body(msg: email.message.Message) -> str:
             if ctype == "text/plain" and "attachment" not in disp.lower():
                 payload = part.get_payload(decode=True)
                 if payload:
-                    charset = part.get_content_charset() or "utf-8"
-                    return payload.decode(charset, errors="replace").strip()
+                    return _safe_decode(payload, part.get_content_charset()).strip()
         for part in msg.walk():
             if part.get_content_type() == "text/html":
                 payload = part.get_payload(decode=True)
                 if payload:
-                    charset = part.get_content_charset() or "utf-8"
-                    html = payload.decode(charset, errors="replace")
-                    return re.sub(r"<[^>]+>", " ", html).strip()
+                    html = _safe_decode(payload, part.get_content_charset())
+                    html = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
+                    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
     else:
         payload = msg.get_payload(decode=True)
         if payload:
-            charset = msg.get_content_charset() or "utf-8"
-            return payload.decode(charset, errors="replace").strip()
+            return _safe_decode(payload, msg.get_content_charset()).strip()
     return ""
 
 
@@ -704,7 +791,13 @@ def _sync_imap_locked(st: dict[str, Any], limit: int = 50) -> tuple[int, str]:
                 return 0, "Connected cleanly (0 unread emails)."
             ids = data[0].split()
             existing_ids = {m.get("external_id") for m in st["messages"]}
+            pending_more = False
             for msg_num in reversed(ids[-limit:]):
+                if added >= IMAP_MAX_NEW_PER_SYNC:
+                    # Each new email needs an AI pass; leave the rest for the next sync
+                    # so one call never runs for many minutes.
+                    pending_more = True
+                    break
                 _, msg_data = mail.fetch(msg_num, "(BODY.PEEK[])")
                 if not msg_data or not isinstance(msg_data[0], tuple):
                     continue
@@ -733,7 +826,8 @@ def _sync_imap_locked(st: dict[str, Any], limit: int = 50) -> tuple[int, str]:
                 row["message_id_header"] = msg_id
                 existing_ids.add(ext_id)
                 added += 1
-        return added, f"Synced {added} unread emails via IMAP."
+        more = " More will follow on the next sync." if pending_more else ""
+        return added, f"Synced {added} unread emails via IMAP.{more}"
     except Exception as exc:
         return 0, f"IMAP error: {exc}"
 
@@ -844,6 +938,58 @@ def _fetch_nearby_places(lat: float, lon: float, walking_tracks: bool = False) -
     return []
 
 
+def _slim_message(m: dict[str, Any]) -> dict[str, Any]:
+    body = str(m.get("body", ""))
+    return {
+        "channel": m.get("channel"),
+        "from": m.get("sender_name"),
+        "subject": m.get("subject"),
+        "priority": m.get("priority"),
+        "status": m.get("status"),
+        "summary": m.get("needs_summary"),
+        "body": body[:400] + ("…" if len(body) > 400 else ""),
+        "received_at": m.get("received_at"),
+    }
+
+
+def _slim_call(c: dict[str, Any]) -> dict[str, Any]:
+    tr = str(c.get("transcript", ""))
+    return {
+        "caller": c.get("caller_number"),
+        "when": c.get("started_at"),
+        "status": c.get("status"),
+        "appointment_id": c.get("appointment_id"),
+        "transcript": tr[-400:],
+    }
+
+
+_AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _parse_time_of_day(text: str) -> str | None:
+    """'18:00', '7:30 pm', '6 pm', '٦ مساءً' -> 'HH:MM' (24h); bare numbers are ignored."""
+    t = text.translate(_AR_DIGITS).lower().replace("٫", ":")
+    rx = re.compile(
+        r"(?<!\d)(\d{1,2})(?:[:.](\d{2}))?\s*"
+        r"(?:(a\.?m\.?|p\.?m\.?|صباحاً|صباحا|مساءً|مساء|الظهر|العصر|الليل|ص|م)(?![\u0600-\u06FFa-z]))?(?!\d)"
+    )
+    for m in rx.finditer(t):
+        has_min = m.group(2) is not None
+        marker = (m.group(3) or "").replace(".", "")
+        if not has_min and not marker:
+            continue
+        h, mi = int(m.group(1)), int(m.group(2) or 0)
+        is_pm = marker == "pm" or marker.startswith("مساء") or marker in ("م", "العصر", "الليل") or (marker == "الظهر" and h < 12)
+        is_am = marker == "am" or marker.startswith("صباح") or marker == "ص"
+        if is_pm and h < 12:
+            h += 12
+        if is_am and h == 12:
+            h = 0
+        if 0 <= h <= 23 and 0 <= mi <= 59:
+            return f"{h:02d}:{mi:02d}"
+    return None
+
+
 class PersonaaHandler(BaseHTTPRequestHandler):
     server_version = "PersonaaPC/1.1"
 
@@ -872,14 +1018,47 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return {}
 
+    def _safe(self, fn: Any) -> None:
+        """One failing request must answer with JSON, never drop the connection."""
+        try:
+            fn()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        except Exception as exc:  # noqa: BLE001
+            print(f"[error] {self.command} {self.path}: {exc!r}")
+            try:
+                self._send_json(500, {"error": f"Server error: {exc}"})
+            except Exception:
+                pass
+
+    def do_GET(self) -> None:
+        self._safe(self._do_GET)
+
+    def do_PUT(self) -> None:
+        self._safe(self._do_PUT)
+
+    def do_PATCH(self) -> None:
+        self._safe(self._do_PATCH)
+
+    def do_DELETE(self) -> None:
+        self._safe(self._do_DELETE)
+
+    def do_POST(self) -> None:
+        self._safe(self._do_POST)
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        # Quieter console: skip the noisy per-request lines for health checks.
+        if "/health" not in str(args[0] if args else ""):
+            super().log_message(format, *args)
+
     def _check_auth(self) -> bool:
         tok = self.headers.get("X-PA-Token", "").strip()
-        if tok == API_TOKEN:
+        if secrets.compare_digest(tok.encode("utf-8"), API_TOKEN.encode("utf-8")):
             return True
         self._send_json(401, {"error": "Unauthorized: invalid X-PA-Token"})
         return False
 
-    def do_GET(self) -> None:
+    def _do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
 
@@ -919,7 +1098,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": f"Unknown endpoint: {path}"})
 
-    def do_PUT(self) -> None:
+    def _do_PUT(self) -> None:
         if not self._check_auth():
             return
         path = urllib.parse.urlparse(self.path).path.rstrip("/")
@@ -953,7 +1132,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": f"Unknown PUT: {path}"})
 
-    def do_PATCH(self) -> None:
+    def _do_PATCH(self) -> None:
         if not self._check_auth():
             return
         path = urllib.parse.urlparse(self.path).path.rstrip("/")
@@ -967,9 +1146,11 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 mid = int(m_msg.group(1))
                 for m in st["messages"]:
                     if m["id"] == mid:
-                        if "priority" in body:
+                        if "priority" in body and body["priority"] in ("critical", "action_needed", "attention", "not_important"):
                             m["priority"] = body["priority"]
                             m["action_required"] = 1 if body["priority"] in ("critical", "action_needed") else 0
+                        if "status" in body and body["status"] in ("unread", "done", "replied"):
+                            m["status"] = body["status"]
                         _save_state(st)
                         self._send_json(200, m)
                         return
@@ -978,10 +1159,12 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 gid = int(m_goal.group(1))
                 for g in st["goals"]:
                     if g["id"] == gid:
-                        pct = int(body.get("progress_pct", g.get("progress_pct", 0)))
+                        pct = max(0, min(100, int(body.get("progress_pct", g.get("progress_pct", 0)))))
                         g["progress_pct"] = pct
                         if pct >= 100:
                             g["status"] = "completed"
+                        elif g.get("status") == "completed":
+                            g["status"] = "active"
                         _save_state(st)
                         self._send_json(200, g)
                         return
@@ -989,22 +1172,22 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": f"Unknown PATCH: {path}"})
 
-    def do_DELETE(self) -> None:
+    def _do_DELETE(self) -> None:
         if not self._check_auth():
             return
         path = urllib.parse.urlparse(self.path).path.rstrip("/")
-        m_goal = re.fullmatch(r"/goals/(\d+)", path)
-        if not m_goal:
+        m = re.fullmatch(r"/(goals|messages|appointments)/(\d+)", path)
+        if not m:
             self._send_json(404, {"error": f"Unknown DELETE: {path}"})
             return
-        gid = int(m_goal.group(1))
+        coll, rid = m.group(1), int(m.group(2))
         with STATE_LOCK:
             st = _load_state()
-            st["goals"] = [g for g in st["goals"] if g["id"] != gid]
+            st[coll] = [x for x in st.get(coll, []) if x.get("id") != rid]
             _save_state(st)
-        self._send_json(200, {"deleted": gid})
+        self._send_json(200, {"deleted": rid})
 
-    def do_POST(self) -> None:
+    def _do_POST(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path.rstrip("/")
 
@@ -1018,7 +1201,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             with STATE_LOCK:
                 st = _load_state()
                 owner = str(st["profile"].get("name", "User"))
-                slots = _find_free_slots(st)
+                slots = _find_free_slots(st, days=2)
                 row = next((c for c in st["calls"] if c.get("call_sid") == call_sid), None)
                 if row is None:
                     row = {
@@ -1033,12 +1216,18 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     st["calls"].append(row)
                 if speech:
                     row["transcript"] += f"Caller: {speech}\n"
-                ai_raw = ollama_chat(
+                transcript_so_far = row["transcript"]
+                ai_raw = ollama_chat_unlocked(
+                    st,
                     f"You are {owner}'s polite phone secretary. Reply in 1-2 short spoken sentences.\n"
-                    f"Free slots today: {json.dumps(slots[:5])}\n"
-                    f"Transcript:\n{row['transcript']}\nCaller ({caller}) just said: {speech or 'Connected'}\n"
-                    'Return ONLY JSON: {"say": "...", "chosen_slot_iso": "", "done": false}'
+                    f"Free slots: {json.dumps(slots[:5])}\n"
+                    f"Transcript:\n{transcript_so_far}\nCaller ({caller}) just said: {speech or 'Connected'}\n"
+                    'Return ONLY JSON: {"say": "...", "chosen_slot_iso": "", "done": false}',
+                    timeout=12,
                 )
+                row = next((c for c in st["calls"] if c.get("call_sid") == call_sid), None) or row
+                if row not in st["calls"]:
+                    st["calls"].append(row)
                 parsed_ai = _extract_json(ai_raw) or {}
                 say = str(parsed_ai.get("say") or f"Hello, you reached {owner}'s assistant. How may I help you today?")
                 chosen = str(parsed_ai.get("chosen_slot_iso") or "")
@@ -1179,11 +1368,10 @@ class PersonaaHandler(BaseHTTPRequestHandler):
 
                 action_taken = ""
                 created_reminder: dict[str, Any] | None = None
-                if ("remind" in q_lower or "exercise" in q_lower or "تذكير" in q_lower) and any(
-                    w in q_lower for w in ("set", "add", "create", "أضف", "ذكرني")
+                if ("remind" in q_lower or "exercise" in q_lower or "تذكير" in q_lower or "ذكرني" in q_lower) and any(
+                    w in q_lower for w in ("set", "add", "create", "remind me", "أضف", "ذكرني")
                 ):
-                    m_time = re.search(r"\b(\d{2}:\d{2})\b", query)
-                    hhmm = m_time.group(1) if m_time else "18:00"
+                    hhmm = _parse_time_of_day(query) or "18:00"
                     created_reminder = {"id": _alloc_id(st), "title": query, "time_hhmm": hhmm}
                     st.setdefault("reminders", []).append(created_reminder)
                     action_taken += f"Added reminder at {hhmm}.\n"
@@ -1220,13 +1408,19 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     },
                     "weather": weather,
                     "prayer_times": prayers,
-                    "free_appointment_slots_today": _find_free_slots(st)[:8],
-                    "unread_messages": [m for m in st["messages"] if m.get("status") == "unread"][-15:],
-                    "recent_messages": st["messages"][-15:],
-                    "calls": st["calls"][-10:],
-                    "appointments": st["appointments"][-15:],
+                    "free_appointment_slots": _find_free_slots(st, days=2)[:8],
+                    "unread_messages": [_slim_message(m) for m in st["messages"] if m.get("status") == "unread"][-15:],
+                    "recent_messages": [_slim_message(m) for m in st["messages"][-8:]],
+                    "calls": [_slim_call(c) for c in st["calls"][-10:]],
+                    "appointments": [
+                        a for a in sorted(st["appointments"], key=lambda a: str(a.get("start_iso", "")))
+                        if str(a.get("end_iso", "")) >= datetime.now().strftime("%Y-%m-%dT%H:%M")
+                    ][:15],
                     "reminders": st.get("reminders", [])[-15:],
-                    "goals": st["goals"],
+                    "goals": [
+                        {k: g.get(k) for k in ("title", "category", "priority", "horizon", "progress_pct", "target_date", "reminder_hhmm", "status")}
+                        for g in st["goals"]
+                    ],
                     "goal_alignment": _judge_goal_alignment(st, query),
                     "lifestyle_memory": st.get("lifestyle_memory", {}),
                 }
@@ -1237,13 +1431,14 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 if body.get("phone_contacts"):
                     ctx["phone_contacts"] = body["phone_contacts"]
 
-                _save_state(st)
-                reply = ollama_chat(
+                reply = ollama_chat_unlocked(
+                    st,
                     f"You are Personaa ({prof.get('assistant_style', 'mate')}), {owner}'s full private AI assistant running locally via Ollama.\n"
                     f"You DO have full live access to location, weather, prayer_times, nearby_places, messages, emails, calls, calendar appointments, reminders, goals, lifestyle_memory, contacts, and smart_devices inside the JSON below—use them directly and NEVER say you lack access.\n"
                     f"Respect goal priority levels (critical > serious > good_to_do > fun) and message priorities (critical > action_needed > attention > not_important).\n"
                     f"Live data: {json.dumps(ctx, ensure_ascii=False)}\n\n"
-                    f"User request: {query}\nAnswer concretely in the user's language (Arabic or English)."
+                    f"User request: {query}\nAnswer concretely and briefly in the user's language (Arabic or English).",
+                    timeout=80,
                 ) or "Ollama did not respond. Make sure `ollama serve` is running on your PC."
                 resp_payload: dict[str, Any] = {"reply": f"{action_taken}{reply}".strip()}
                 if created_reminder:
@@ -1265,7 +1460,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 csid = str(body.get("call_sid", f"free_{int(time.time())}"))
                 caller = str(body.get("caller_number", "Caller"))
                 speech = str(body.get("speech", ""))
-                slots = _find_free_slots(st)
+                slots = _find_free_slots(st, days=2)
                 row = next((c for c in st["calls"] if c.get("call_sid") == csid), None)
                 if row is None:
                     greeting = f"Hello, you've reached {owner}'s private AI secretary. How can I help?"
@@ -1284,12 +1479,23 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                         self._send_json(200, {"call_sid": csid, "say": greeting, "done": False})
                         return
                 row["transcript"] += f"Caller: {speech}\n"
-                ai_raw = ollama_chat(
+                transcript_so_far = row["transcript"]
+                ai_raw = ollama_chat_unlocked(
+                    st,
                     f"You are {owner}'s warm AI phone secretary. Reply in 1-2 short sentences in the caller's language.\n"
-                    f"Free slots today: {json.dumps(slots[:5])}\n"
-                    f"Transcript:\n{row['transcript']}\n"
-                    'Return ONLY JSON: {"say": "...", "chosen_slot_iso": "", "done": false}'
+                    f"Free slots: {json.dumps(slots[:5])}\n"
+                    f"Transcript:\n{transcript_so_far}\n"
+                    'Return ONLY JSON: {"say": "...", "chosen_slot_iso": "", "done": false}',
+                    timeout=25,
                 )
+                row = next((c for c in st["calls"] if c.get("call_sid") == csid), None)
+                if row is None:
+                    row = {
+                        "id": _alloc_id(st), "call_sid": csid, "caller_number": caller,
+                        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"), "transcript": transcript_so_far,
+                        "appointment_id": None, "status": "in_progress",
+                    }
+                    st["calls"].append(row)
                 parsed_ai = _extract_json(ai_raw) or {}
                 say = str(parsed_ai.get("say") or ai_raw or f"I've noted your request for {owner}.")
                 chosen = str(parsed_ai.get("chosen_slot_iso") or "")
@@ -1310,7 +1516,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 g_cat = str(body.get("category", "personal"))
                 g_prio = str(body.get("priority", "serious"))
                 is_ex = any(w in f"{g_title} {g_cat}".lower() for w in ("exercise", "workout", "pushup", "walk", "run", "gym", "fitness", "رياضة", "تمرين"))
-                tip = ollama_chat(
+                tip = ollama_chat_unlocked(
+                    st,
                     f"Give 1 short actionable spoken hint (1-2 sentences) for goal '{g_title}' "
                     f"(category: {g_cat}, priority: {g_prio}). "
                     + ("If fitness/exercise, give exact reps/activity like 'do 10 pushups and a 10-min walk right now'." if is_ex else "")
@@ -1371,13 +1578,23 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                         if not any(abs(now.hour - int(h.split(":")[0])) <= 1 for h in pref_hours if ":" in str(h)):
                             continue
                     is_ex = any(w in f"{g.get('title', '')} {g.get('category', '')}".lower() for w in ("exercise", "workout", "pushup", "walk", "run", "gym", "fitness", "رياضة", "تمرين"))
-                    g["last_tip"] = ollama_chat(
-                        f"Give 1 concrete spoken reminder/advice (1-2 sentences) for goal '{g['title']}' ({prio}, {g.get('progress_pct', 0)}%, active hours: {', '.join(pref_hours) or 'flexible'}). "
-                        + ("Give exact exercise reps like 'do 10 pushups right now'." if is_ex else "")
-                    ) or g.get("last_tip", "")
+                    gid = g.get("id")
+                    old_tip = g.get("last_tip", "")
+                    # Mark first so parallel refreshes do not coach the same goal twice.
                     g["last_tip_at"] = now.isoformat()
+                    tip = ollama_chat_unlocked(
+                        st,
+                        f"Give 1 concrete spoken reminder/advice (1-2 sentences) for goal '{g['title']}' ({prio}, {g.get('progress_pct', 0)}%, active hours: {', '.join(pref_hours) or 'flexible'}). "
+                        + ("Give exact exercise reps like 'do 10 pushups right now'." if is_ex else ""),
+                    ) or old_tip
+                    fresh_goal = next((x for x in st["goals"] if x.get("id") == gid), None)
+                    if fresh_goal is None:
+                        self._send_json(200, {"goal": None})
+                        return
+                    fresh_goal["last_tip"] = tip
+                    fresh_goal["last_tip_at"] = now.isoformat()
                     _save_state(st)
-                    self._send_json(200, {"goal": g})
+                    self._send_json(200, {"goal": fresh_goal})
                     return
                 self._send_json(200, {"goal": None})
                 return
@@ -1387,11 +1604,18 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 gid = int(m_coach.group(1))
                 for g in st["goals"]:
                     if g["id"] == gid:
-                        g["last_tip"] = ollama_chat(
-                            f"Give 1 motivating coaching tip for '{g['title']}' currently at {g['progress_pct']}%."
-                        ) or g["last_tip"]
+                        title, pct, old_tip = g.get("title", ""), g.get("progress_pct", 0), g.get("last_tip", "")
+                        tip = ollama_chat_unlocked(
+                            st,
+                            f"Give 1 motivating, practical coaching tip (1-2 sentences) for '{title}' currently at {pct}%.",
+                        ) or old_tip
+                        fresh_goal = next((x for x in st["goals"] if x.get("id") == gid), None)
+                        if fresh_goal is None:
+                            break
+                        fresh_goal["last_tip"] = tip
+                        fresh_goal["last_tip_at"] = datetime.now().isoformat()
                         _save_state(st)
-                        self._send_json(200, g)
+                        self._send_json(200, fresh_goal)
                         return
                 self._send_json(404, {"error": "Goal not found"})
                 return
@@ -1401,7 +1625,11 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 with_person = str(body.get("with_person", "")).strip()
                 start_iso = str(body.get("start_iso", "")).strip()
                 source = str(body.get("source", "manual")).strip()
-                appt = _book_appointment(st, title, with_person, start_iso, source=source)
+                try:
+                    duration = int(body.get("duration_minutes", 30) or 30)
+                except (TypeError, ValueError):
+                    duration = 30
+                appt = _book_appointment(st, title, with_person, start_iso, source=source, duration_minutes=duration)
                 if appt is None:
                     self._send_json(400, {"error": "Time is during sleeping hours, invalid, or conflicts with an existing appointment."})
                     return
@@ -1545,13 +1773,78 @@ def _start_cloudflared(port: int) -> subprocess.Popen[str] | None:
             if m and not REMOTE_URL:
                 REMOTE_URL = m.group(0)
                 ready.set()
+                if _BANNER_DONE:
+                    # Tunnel came up after the banner was printed: show the QR now.
+                    print(f"Remote HTTPS   : {REMOTE_URL}")
+                    _show_pairing_qr()
 
     threading.Thread(target=_reader, daemon=True).start()
     ready.wait(timeout=12)
     return proc
 
 
+def _pairing_uri() -> str:
+    q = urllib.parse.urlencode({"url": REMOTE_URL, "token": API_TOKEN})
+    return f"personaa://pair?{q}"
+
+
+def _show_pairing_qr() -> None:
+    """Optional QR pairing: Personaa -> Settings -> Connections -> Scan QR.
+
+    Shows the code in this window and in a local page (data/pair_qr.html) that
+    opens in the browser. The page holds the token, so it is kept only in
+    backend/data (git-ignored) and is never served over the tunnel.
+    """
+    if not SHOW_PAIR_QR or not REMOTE_URL:
+        return
+    try:
+        import qrcode  # type: ignore
+        import qrcode.image.svg  # type: ignore
+    except ImportError:
+        print("QR pairing     : install it with  .venv\\Scripts\\python -m pip install qrcode  (optional)")
+        return
+    uri = _pairing_uri()
+    try:
+        qr = qrcode.QRCode(border=2)
+        qr.add_data(uri)
+        qr.make(fit=True)
+        print("Scan this with Personaa -> Settings -> Connections -> Scan QR from PC:")
+        qr.print_ascii(invert=True)
+    except Exception:
+        print("QR pairing     : (this console cannot draw the QR; use the browser page)")
+    try:
+        svg = qrcode.make(uri, image_factory=qrcode.image.svg.SvgPathImage, border=2).to_string().decode("utf-8")
+        page = DATA_DIR / "pair_qr.html"
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        page.write_text(
+            "<!doctype html><meta charset='utf-8'><title>Personaa pairing</title>"
+            "<body style='font-family:Segoe UI,Arial;text-align:center;padding:24px;background:#f6f7fb'>"
+            "<h2>Pair your phone with this PC</h2>"
+            "<p>Personaa &rarr; Settings &rarr; Connections &rarr; <b>Scan QR from PC</b></p>"
+            f"<div style='width:320px;margin:auto;background:#fff;padding:16px;border-radius:16px'>{svg}</div>"
+            f"<p style='color:#555'>{REMOTE_URL}</p>"
+            "<p style='color:#a00'>Keep this private: the code contains your API token. "
+            "A new code appears each time the server starts.</p></body>",
+            encoding="utf-8",
+        )
+        if os.environ.get("PA_PAIR_QR_OPEN", "1") != "0":
+            if hasattr(os, "startfile"):
+                os.startfile(str(page))  # type: ignore[attr-defined]
+            else:
+                import webbrowser
+
+                webbrowser.open(page.as_uri())
+        print(f"QR page        : {page}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"QR pairing     : could not create the QR page ({exc})")
+
+
 def main() -> None:
+    global _BANNER_DONE
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[attr-defined]
+    except Exception:
+        pass
     srv = ThreadingHTTPServer((HOST, PORT), PersonaaHandler)
     tunnel_proc = _start_cloudflared(PORT)
     print("=" * 68)
@@ -1560,9 +1853,12 @@ def main() -> None:
     print(f"Remote HTTPS   : {REMOTE_URL or '(cloudflared not found or timed out)'}")
     print(f"Ollama URL     : {OLLAMA_URL} (model: {_pick_ollama_model()})")
     print(f"API Token      : {API_TOKEN}")
-    print("Enter Remote HTTPS URL & API Token inside Personaa -> Settings.")
+    print("Enter Remote HTTPS URL & API Token inside Personaa -> Settings,")
+    print("or scan the QR code below (Settings -> Connections -> Scan QR from PC).")
     print("Keep this ONE window open. Press Ctrl+C to stop both server & tunnel.")
     print("=" * 68)
+    _show_pairing_qr()
+    _BANNER_DONE = True
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

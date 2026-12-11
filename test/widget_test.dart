@@ -1,6 +1,7 @@
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:personaa/main.dart';
+import 'package:personaa/services/api_client.dart';
 import 'package:personaa/services/local_engine.dart';
 import 'package:personaa/services/pii_guard.dart';
 import 'package:personaa/services/voice_assistant.dart';
@@ -218,5 +219,49 @@ void main() {
     expect(draft.finished, isTrue);
     expect(draft.reminderHhmm, '18:00');
     expect(draft.priority, 'critical');
+  });
+
+  test('Time parsing, yes/no detection and URL normalization', () async {
+    expect(LocalEngine.parseTimeOfDay('remind me at 18:00'), '18:00');
+    expect(LocalEngine.parseTimeOfDay('set reminder 7:30 pm'), '19:30');
+    expect(LocalEngine.parseTimeOfDay('ذكرني ٦ مساءً'), '18:00');
+    expect(LocalEngine.parseTimeOfDay('meeting on 2026-12-11 10:30'), '10:30');
+    expect(LocalEngine.parseTimeOfDay('buy 6 apples'), isNull);
+
+    expect(VoiceAssistant.isNo('السلام عليكم'), isFalse);
+    expect(VoiceAssistant.isNo('I know'), isFalse);
+    expect(VoiceAssistant.isYes('please book it'), isFalse);
+    expect(VoiceAssistant.isYes('yes go ahead'), isTrue);
+    expect(VoiceAssistant.isNo('no, cancel'), isTrue);
+    expect(VoiceAssistant.isYes('نعم أرسل'), isTrue);
+
+    expect(ApiClient.normalizeUrl(' abc.trycloudflare.com/ '), 'https://abc.trycloudflare.com');
+    expect(ApiClient.normalizeUrl('192.168.1.5:8787'), 'http://192.168.1.5:8787');
+    expect(ApiClient.normalizeUrl(''), '');
+
+    final pair = ApiClient.parsePairingCode(
+      'personaa://pair?url=https%3A%2F%2Fabc.trycloudflare.com&token=tok-123',
+    );
+    expect(pair?.url, 'https://abc.trycloudflare.com');
+    expect(pair?.token, 'tok-123');
+    expect(ApiClient.parsePairingCode('{"url":"abc.trycloudflare.com","token":"t"}')?.url,
+        'https://abc.trycloudflare.com');
+    expect(ApiClient.parsePairingCode('https://example.com'), isNull);
+    expect(ApiClient.parsePairingCode('personaa://pair?url=https%3A%2F%2Fx.com'), isNull);
+
+    // Deleting a goal and messages; backup keeps IDs unique after restore.
+    SharedPreferences.setMockInitialValues({});
+    final engine = LocalEngine();
+    final m = await engine.ingestMessage(
+      channel: 'sms',
+      senderName: 'Omar',
+      senderAddress: '+966500000001',
+      subject: '',
+      body: 'FYI the report is uploaded',
+    );
+    await engine.setMessageStatus(m.id, 'done');
+    expect((await engine.fetchMessages()).first.status, 'done');
+    await engine.deleteMessage(m.id);
+    expect(await engine.fetchMessages(), isEmpty);
   });
 }

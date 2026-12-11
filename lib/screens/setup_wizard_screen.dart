@@ -4,6 +4,7 @@ import '../services/api_client.dart';
 import '../services/app_i18n.dart';
 import '../services/device_bridge.dart';
 import '../widgets/personaa_logo.dart';
+import '../widgets/ui_kit.dart';
 
 class SetupWizardScreen extends StatefulWidget {
   final ApiClient api;
@@ -58,7 +59,60 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
     super.initState();
     _backendCtrl.text = widget.api.baseUrl;
     _tokenCtrl.text = widget.api.apiToken;
+    _prefill();
     _checkAndPromptPermissions();
+  }
+
+  /// When re-running the wizard, start from the saved profile so finishing it
+  /// never wipes the name, email, phone or sleep hours.
+  Future<void> _prefill() async {
+    try {
+      final p = await widget.api.local.fetchProfile();
+      if (!mounted) return;
+      setState(() {
+        if (p.name != 'User') _nameCtrl.text = p.name;
+        _emailCtrl.text = p.email;
+        _phoneCtrl.text = p.phone;
+        _cityCtrl.text = p.city;
+        _countryCtrl.text = p.country;
+        _sleepStartCtrl.text = p.sleepStart;
+        _sleepEndCtrl.text = p.sleepEnd;
+        _autoAnswer = p.autoAnswerCalls;
+        _assistantStyle = const ['mate', 'coach', 'executive', 'calm'].contains(p.assistantStyle)
+            ? p.assistantStyle
+            : 'mate';
+      });
+    } catch (_) {}
+  }
+
+  Future<void> _skip() async {
+    try {
+      await widget.api.updateProfile({'setup_completed': 1, 'language': AppI18n.lang.value});
+    } catch (_) {
+      try {
+        await widget.api.local.updateProfile({'setup_completed': 1});
+      } catch (_) {}
+    }
+    if (mounted) widget.onFinished();
+  }
+
+  String _permLabel(String key) {
+    switch (key) {
+      case 'Contacts':
+        return AppI18n.t('Contacts', 'جهات الاتصال');
+      case 'Calendar':
+        return AppI18n.t('Calendar', 'التقويم');
+      case 'Phone':
+        return AppI18n.t('Phone', 'الهاتف');
+      case 'Location':
+        return AppI18n.t('Location', 'الموقع');
+      case 'Notifications':
+        return AppI18n.t('Notifications', 'الإشعارات');
+      case 'Nearby':
+        return AppI18n.t('Nearby devices', 'الأجهزة القريبة');
+      default:
+        return key;
+    }
   }
 
   Future<void> _checkAndPromptPermissions() async {
@@ -69,10 +123,26 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
 
   Future<void> _testServer() async {
     await widget.api.saveConnectionSettings(_backendCtrl.text, token: _tokenCtrl.text);
-    setState(() => _serverTestMsg = 'Checking PC server...');
+    setState(() => _serverTestMsg = AppI18n.t('Checking PC server…', 'جارٍ فحص الخادم…'));
     final res = await widget.api.testBackendConnection();
     if (!mounted) return;
     setState(() => _serverTestMsg = (res['detail'] ?? 'Done').toString());
+  }
+
+  Future<void> _pairWithQr() async {
+    try {
+      final res = await widget.api.pairWithQr(widget.device);
+      if (res == null || !mounted) return;
+      setState(() {
+        _backendCtrl.text = widget.api.baseUrl;
+        _tokenCtrl.text = widget.api.apiToken;
+        _serverTestMsg = res.ok
+            ? '${AppI18n.t('Paired ✓', 'تم الربط ✓')} ${res.message}'
+            : res.message;
+      });
+    } catch (e) {
+      if (mounted) setState(() => _serverTestMsg = Ui.err(e));
+    }
   }
 
   Future<void> _openUrl(String url) async {
@@ -84,7 +154,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
 
   Future<void> _testGemini() async {
     await widget.api.saveConnectionSettings(_backendCtrl.text);
-    setState(() => _geminiTestMsg = 'Testing...');
+    setState(() => _geminiTestMsg = AppI18n.t('Testing…', 'جارٍ الاختبار…'));
     try {
       final res = await widget.api.testGeminiKey(_geminiCtrl.text);
       if (!mounted) return;
@@ -129,12 +199,16 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
       widget.onFinished();
     } catch (e) {
       if (!mounted) return;
-      await widget.api.saveLocalGeminiKey(_geminiCtrl.text);
+      if (_geminiCtrl.text.trim().isNotEmpty) {
+        await widget.api.saveLocalGeminiKey(_geminiCtrl.text);
+      }
       if (!mounted) return;
       setState(() => _saving = false);
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Saved locally. Start run_backend.bat on PC to sync ($e).'),
+      Ui.toast(
+        context,
+        AppI18n.t(
+          'Saved on this phone. Start start_pc_server.bat on your PC to sync (${Ui.err(e)}).',
+          'تم الحفظ على الهاتف. شغّل start_pc_server.bat على الكمبيوتر للمزامنة (${Ui.err(e)}).',
         ),
       );
       widget.onFinished();
@@ -148,7 +222,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         title: const PersonaaLogo(size: 28),
         actions: [
           TextButton(
-            onPressed: widget.onFinished,
+            onPressed: _skip,
             child: Text(AppI18n.t('Skip', 'تخطي')),
           ),
         ],
@@ -218,7 +292,9 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                             e.value ? Icons.check_circle : Icons.warning_amber,
                             size: 16,
                           ),
-                          label: Text('${e.key}: ${e.value ? "Granted" : "Missing"}'),
+                          label: Text(
+                            '${_permLabel(e.key)}: ${e.value ? AppI18n.t('Granted', 'ممنوح') : AppI18n.t('Missing', 'ناقص')}',
+                          ),
                         ),
                       )
                       .toList(),
@@ -357,6 +433,12 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   ),
                 ),
                 const SizedBox(height: 6),
+                FilledButton.tonalIcon(
+                  onPressed: _pairWithQr,
+                  icon: const Icon(Icons.qr_code_scanner),
+                  label: Text(AppI18n.t('Scan QR from PC (optional)', 'مسح رمز QR من الكمبيوتر (اختياري)')),
+                ),
+                const SizedBox(height: 6),
                 Row(
                   children: [
                     OutlinedButton(
@@ -396,14 +478,30 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                     Expanded(
                       child: TextField(
                         controller: _sleepStartCtrl,
-                        decoration: InputDecoration(labelText: AppI18n.t('Sleep Start (HH:MM)', 'بداية النوم (HH:MM)')),
+                        readOnly: true,
+                        onTap: () async {
+                          final t = await Ui.pickTime(context, _sleepStartCtrl.text);
+                          if (t != null) _sleepStartCtrl.text = t;
+                        },
+                        decoration: InputDecoration(
+                          labelText: AppI18n.t('Sleep start', 'بداية النوم'),
+                          suffixIcon: const Icon(Icons.bedtime_outlined),
+                        ),
                       ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: TextField(
                         controller: _sleepEndCtrl,
-                        decoration: InputDecoration(labelText: AppI18n.t('Sleep End (HH:MM)', 'نهاية النوم (HH:MM)')),
+                        readOnly: true,
+                        onTap: () async {
+                          final t = await Ui.pickTime(context, _sleepEndCtrl.text);
+                          if (t != null) _sleepEndCtrl.text = t;
+                        },
+                        decoration: InputDecoration(
+                          labelText: AppI18n.t('Sleep end', 'نهاية النوم'),
+                          suffixIcon: const Icon(Icons.wb_sunny_outlined),
+                        ),
                       ),
                     ),
                   ],

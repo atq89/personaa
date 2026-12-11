@@ -69,8 +69,9 @@ class GeminiModelResolver {
       final res = await http
           .get(
             Uri.parse(
-              'https://generativelanguage.googleapis.com/v1beta/models?key=$apiKey',
+              'https://generativelanguage.googleapis.com/v1beta/models?pageSize=200',
             ),
+            headers: {'x-goog-api-key': apiKey},
           )
           .timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return const [];
@@ -121,9 +122,10 @@ class GeminiModelResolver {
     return http
         .post(
           Uri.parse(
-            'https://generativelanguage.googleapis.com/v1beta/models/$clean:generateContent?key=$apiKey',
+            'https://generativelanguage.googleapis.com/v1beta/models/$clean:generateContent',
           ),
-          headers: const {'Content-Type': 'application/json'},
+          // Key in a header (not the URL) so it never lands in proxy/server logs.
+          headers: {'Content-Type': 'application/json', 'x-goog-api-key': apiKey},
           body: jsonEncode(payload),
         )
         .timeout(timeout);
@@ -249,13 +251,28 @@ class OpenAiModelResolver {
     }
   }
 
+  /// Newer reasoning models (gpt-5*, o-series) reject `max_tokens` and custom
+  /// `temperature`; translate the payload so discovery fallbacks still work.
+  static Map<String, dynamic> _adaptPayload(String model, Map<String, dynamic> payload) {
+    final body = Map<String, dynamic>.from(payload)..['model'] = model;
+    final lower = model.toLowerCase();
+    final isReasoning = RegExp(r'^(gpt-([5-9]|\d{2})|o\d)').hasMatch(lower);
+    if (isReasoning) {
+      if (body.containsKey('max_tokens')) {
+        body['max_completion_tokens'] = body.remove('max_tokens');
+      }
+      body.remove('temperature');
+    }
+    return body;
+  }
+
   static Future<http.Response> _postChat(
     String model,
     String apiKey,
     Map<String, dynamic> payload,
     Duration timeout,
   ) {
-    final body = Map<String, dynamic>.from(payload)..['model'] = model;
+    final body = _adaptPayload(model, payload);
     return http
         .post(
           Uri.parse('https://api.openai.com/v1/chat/completions'),

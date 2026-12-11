@@ -26,6 +26,14 @@ class LocalEngine {
   static const _kHaUrl = 'home_assistant_url';
   static const _kHaToken = 'home_assistant_token';
   static const _kNextId = 'pa_next_id';
+  static const int _maxMessages = 600;
+
+  static int _idOf(Map<String, dynamic> m) {
+    final v = m['id'];
+    if (v is int) return v;
+    if (v is num) return v.toInt();
+    return int.tryParse('${v ?? ''}') ?? 0;
+  }
 
   static const List<Map<String, String>> kokoroVoices = [
     {'id': 'af_heart', 'label': 'Heart (US Female)'},
@@ -167,9 +175,8 @@ class LocalEngine {
     final maskEnabled = (profile['pii_masking_enabled'] ?? 1) == 1;
     final names = <String>{
       ...knownNames,
-      if ((profile['name'] ?? '').toString().trim().isNotEmpty)
-        (profile['name'] ?? '').toString().trim(),
-    }.toList();
+      (profile['name'] ?? '').toString(),
+    }.map(_cleanNameForMask).where((n) => n.isNotEmpty).toList();
     final confidentialTerms = (profile['confidential_terms'] ?? '')
         .toString()
         .split(RegExp(r'[,;\n]+'))
@@ -251,6 +258,26 @@ class LocalEngine {
 
     if (raw == null) return null;
     return maskEnabled ? PiiGuard.unmask(raw, masked.tokenMap) : raw;
+  }
+
+  static const Set<String> _commonWords = {
+    'user', 'unknown', 'you', 'me', 'team', 'all', 'admin', 'info', 'support',
+    'whatsapp', 'telegram', 'teams', 'gmail', 'outlook', 'messages', 'contact',
+    'the', 'and', 'for', 'personaa', 'assistant', 'caller', 'in-app caller',
+  };
+
+  /// Keeps only real-looking names for masking; short or common words like
+  /// "You" or "Team" would otherwise be masked all over the prompt.
+  static String _cleanNameForMask(String raw) {
+    final n = raw
+        .replaceAll(RegExp(r'<[^>]*>'), '')
+        .replaceFirst(RegExp(r'^~'), '')
+        .replaceAll('"', '')
+        .trim();
+    if (n.length < 3) return '';
+    if (_commonWords.contains(n.toLowerCase())) return '';
+    if (!RegExp(r'[A-Za-z\u0600-\u06FF]').hasMatch(n)) return '';
+    return n;
   }
 
   Map<String, dynamic>? _extractJson(String raw) {
@@ -423,7 +450,7 @@ class LocalEngine {
       ownerEmail: ownerEmail,
     );
 
-    final freeSlots = await findFreeSlots();
+    final freeSlots = await findFreeSlots(days: 3);
     final isMsgAr = detectLanguage('$subject $body') == 'ar';
     final cleanPerson = senderName
         .replaceAll(RegExp(r'<[^>]+>'), '')
@@ -447,7 +474,7 @@ class LocalEngine {
         '${toHeader.isNotEmpty ? "To: $toHeader\n" : ""}'
         '${ccHeader.isNotEmpty ? "Cc: $ccHeader\n" : ""}'
         'Subject: $subject\nBody: $body\n'
-        'Available calendar slots today: ${jsonEncode(freeSlots.take(6).toList())}\n\n'
+        'Available calendar slots (next days, local time): ${jsonEncode(freeSlots.take(8).toList())}\n\n'
         'Rules:\n'
         '1. Check if the message is directly addressed to $owner or only CC\'d / addressed to other people. '
         'If addressed to others without a direct request to $owner, set "action_required": false and "priority": "not_important".\n'
@@ -578,6 +605,11 @@ class LocalEngine {
       'transcript': '',
     };
     latestList.add(row);
+    // Keep storage fast: re-encrypting thousands of rows on every write gets slow.
+    if (latestList.length > _maxMessages) {
+      latestList.sort((a, b) => _idOf(a).compareTo(_idOf(b)));
+      latestList.removeRange(0, latestList.length - _maxMessages);
+    }
     await _writeList(_kMessages, latestList);
     await _recordLifestyleSignal(
       contactName: senderName,
@@ -706,14 +738,14 @@ class LocalEngine {
     return cur >= start || cur < end;
   }
 
-  Future<List<String>> findFreeSlots() async {
+  Future<List<String>> findFreeSlots({int days = 1}) async {
     final profile = await _readProfileMap();
     final sleepStart = (profile['sleep_start'] ?? '23:00').toString();
     final sleepEnd = (profile['sleep_end'] ?? '07:00').toString();
     final appts = await _readList(_kAppointments);
     final now = DateTime.now();
     final dayStart = DateTime(now.year, now.month, now.day);
-    final dayEnd = dayStart.add(const Duration(days: 1));
+    final dayEnd = dayStart.add(Duration(days: days < 1 ? 1 : days));
     final slots = <String>[];
 
     var cursor = dayStart;
@@ -824,8 +856,12 @@ class LocalEngine {
     final cleanSubj = subject.toLowerCase().startsWith('re:')
         ? subject
         : 'Re: ${subject.isEmpty ? "Message" : subject}';
+    // Non-ASCII (e.g. Arabic) subjects must be RFC 2047 encoded or they arrive garbled.
+    final encSubj = RegExp(r'^[\x20-\x7E]*$').hasMatch(cleanSubj)
+        ? cleanSubj
+        : '=?UTF-8?B?${base64Encode(utf8.encode(cleanSubj))}?=';
     final rawMsg =
-        'To: $recipient\r\nSubject: $cleanSubj\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\n$body';
+        'To: $recipient\r\nSubject: $encSubj\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset="utf-8"\r\nContent-Transfer-Encoding: 8bit\r\n\r\n$body';
     final encoded = base64UrlEncode(utf8.encode(rawMsg));
     try {
       final res = await http
@@ -971,7 +1007,7 @@ class LocalEngine {
     transcript += 'Caller: $speech\n';
     final lang = detectLanguage(speech, fallback: (profile['language'] ?? 'en').toString());
     final isAr = lang == 'ar';
-    final slots = await findFreeSlots();
+    final slots = await findFreeSlots(days: 2);
 
     String say = '';
     bool done = false;
@@ -1010,8 +1046,8 @@ class LocalEngine {
           final avail = slots.take(3).map((s) => s.substring(11, 16)).join(', ');
           say = slots.isNotEmpty
               ? (isAr
-                  ? 'الأوقات المتاحة اليوم هي $avail. أي وقت يناسبك؟'
-                  : 'Available times today are $avail. Which one works for you?')
+                  ? 'الأوقات المتاحة هي $avail. أي وقت يناسبك؟'
+                  : 'Available times are $avail. Which one works for you?')
               : (isAr
                   ? 'لا توجد أوقات متاحة اليوم، سأبلغ $owner فوراً.'
                   : 'No free slots today, I will notify $owner right away.');
@@ -1265,7 +1301,12 @@ class LocalEngine {
     for (final g in list) {
       if (g['id'] == goalId) {
         g['progress_pct'] = progressPct;
-        if (progressPct >= 100) g['status'] = 'completed';
+        if (progressPct >= 100) {
+          g['status'] = 'completed';
+          await notifications.cancel(goalId);
+        } else if (g['status'] == 'completed') {
+          g['status'] = 'active';
+        }
         await _writeList(_kGoals, list);
         await _recordLifestyleSignal(
           goalCategory: (g['category'] ?? 'personal').toString(),
@@ -1281,6 +1322,31 @@ class LocalEngine {
     final list = await _readList(_kGoals);
     list.removeWhere((g) => g['id'] == goalId);
     await _writeList(_kGoals, list);
+    await notifications.cancel(goalId);
+    await notifications.cancel(goalId + 5000);
+  }
+
+  // ---- Inbox & calendar housekeeping ----
+
+  Future<void> deleteMessage(int messageId) async {
+    final list = await _readList(_kMessages);
+    list.removeWhere((m) => m['id'] == messageId);
+    await _writeList(_kMessages, list);
+  }
+
+  /// status: 'unread' | 'done' | 'replied'
+  Future<void> setMessageStatus(int messageId, String status) async {
+    final list = await _readList(_kMessages);
+    for (final m in list) {
+      if (m['id'] == messageId) m['status'] = status;
+    }
+    await _writeList(_kMessages, list);
+  }
+
+  Future<void> deleteAppointment(int appointmentId) async {
+    final list = await _readList(_kAppointments);
+    list.removeWhere((a) => a['id'] == appointmentId);
+    await _writeList(_kAppointments, list);
   }
 
   Future<Map<String, dynamic>> _fetchWeather(double lat, double lon, String city) async {
@@ -1307,7 +1373,7 @@ class LocalEngine {
     try {
       final url = (lat != null && lon != null)
           ? 'https://api.aladhan.com/v1/timings?latitude=$lat&longitude=$lon&method=4'
-          : 'https://api.aladhan.com/v1/timingsByCity?city=$city&country=$country&method=4';
+          : 'https://api.aladhan.com/v1/timingsByCity?city=${Uri.encodeQueryComponent(city)}&country=${Uri.encodeQueryComponent(country)}&method=4';
       final resp = await http
           .get(Uri.parse(url))
           .timeout(const Duration(seconds: 6));
@@ -1413,6 +1479,7 @@ class LocalEngine {
 
     final qLower = query.toLowerCase();
     final isLock = _hasKeyword(qLower, ['lock', 'unlock', 'door', 'قفل', 'باب']);
+    final wantsUnlock = _hasKeyword(qLower, ['unlock', 'open', 'افتح']);
     final turnOn = _hasKeyword(qLower, ['on', 'open', 'start', 'unlock', 'شغل', 'افتح']);
     final turnOff = _hasKeyword(qLower, ['off', 'close', 'stop', 'lock', 'اطفئ', 'اقفل', 'أغلق']);
     if (!turnOn && !turnOff) return null;
@@ -1422,16 +1489,17 @@ class LocalEngine {
       final entityId = (d['entity_id'] ?? '').toString();
       final domain = entityId.split('.').first;
       final matchesName = name.split(' ').any((w) => w.length > 2 && qLower.contains(w));
+      // Whole-word checks: "ac" must not match "back"/"contact", "tv" not "tvs".
       final matchesKind =
-          (qLower.contains('tv') && domain == 'media_player') ||
-          ((qLower.contains('ac') || qLower.contains('climate')) && domain == 'climate') ||
-          (qLower.contains('purifier') && domain == 'fan') ||
+          (_hasKeyword(qLower, ['tv', 'television', 'تلفزيون']) && domain == 'media_player') ||
+          (_hasKeyword(qLower, ['ac', 'a/c', 'aircon', 'climate', 'مكيف']) && domain == 'climate') ||
+          (_hasKeyword(qLower, ['purifier', 'منقي']) && domain == 'fan') ||
           (isLock && domain == 'lock');
       if (!matchesName && !matchesKind) continue;
 
       final service = domain == 'lock'
-          ? (qLower.contains('unlock') ? 'unlock' : 'lock')
-          : (turnOn ? 'turn_on' : 'turn_off');
+          ? (wantsUnlock ? 'unlock' : 'lock')
+          : (turnOff && !turnOn ? 'turn_off' : (turnOn ? 'turn_on' : 'turn_off'));
       if (service == 'unlock' && !qLower.contains('confirm')) {
         return 'Security check: say "confirm unlock ${d['name']}" to unlock this door.';
       }
@@ -1452,6 +1520,32 @@ class LocalEngine {
       } catch (_) {}
     }
     return null;
+  }
+
+  /// Compact message/call views for AI prompts (smaller, faster, cheaper).
+  static Map<String, dynamic> _slimMessage(Map<String, dynamic> m) {
+    final body = (m['body'] ?? '').toString();
+    return {
+      'channel': m['channel'],
+      'from': m['sender_name'],
+      'subject': m['subject'],
+      'priority': m['priority'],
+      'summary': m['needs_summary'],
+      'body': body.length > 400 ? '${body.substring(0, 400)}…' : body,
+      'received_at': m['received_at'],
+    };
+  }
+
+  static Map<String, dynamic> _slimCall(Map<String, dynamic> c) {
+    final tr = (c['transcript'] ?? '').toString();
+    return {
+      'caller': c['caller_number'],
+      'when': c['started_at'],
+      'status': c['status'],
+      'summary': c['summary'],
+      'appointment_id': c['appointment_id'],
+      'transcript': tr.length > 400 ? tr.substring(tr.length - 400) : tr,
+    };
   }
 
   Future<Map<String, dynamic>> getLifestyleMemory() async {
@@ -1585,6 +1679,26 @@ class LocalEngine {
         jsonEncode(Map<String, dynamic>.from(data['lifestyle_memory'] as Map)),
       );
     }
+    // Continue IDs after the restored records so new items never collide.
+    var maxId = 0;
+    for (final key in const [_kMessages, _kAppointments, _kCalls, _kGoals, _kReminders]) {
+      for (final row in await _readList(key)) {
+        final id = _idOf(row);
+        if (id > maxId) maxId = id;
+      }
+    }
+    final prefs = await SharedPreferences.getInstance();
+    if ((prefs.getInt(_kNextId) ?? 0) < maxId) await prefs.setInt(_kNextId, maxId);
+    // Re-arm goal reminders on this device.
+    for (final g in await _readList(_kGoals)) {
+      if (g['status'] == 'completed') continue;
+      await notifications.scheduleDailyReminder(
+        id: _idOf(g),
+        title: 'Personaa [${g['priority'] ?? 'serious'}]: ${g['title'] ?? ''}',
+        body: (g['last_tip'] ?? '').toString(),
+        timeHhmm: (g['reminder_hhmm'] ?? '09:00').toString(),
+      );
+    }
   }
 
   Future<String> buildDailyBriefing({double? lat, double? lon}) async {
@@ -1596,13 +1710,44 @@ class LocalEngine {
     );
   }
 
+  /// Parses "18:00", "7:30", "6 pm", "٦ مساءً" etc. into HH:MM (24h), or null.
+  static String? parseTimeOfDay(String input) {
+    const arDigits = '٠١٢٣٤٥٦٧٨٩';
+    var t = input;
+    for (var i = 0; i < 10; i++) {
+      t = t.replaceAll(arDigits[i], '$i');
+    }
+    t = t.toLowerCase().replaceAll('٫', ':');
+    final rx = RegExp(
+      r'(?<!\d)(\d{1,2})(?:[:.](\d{2}))?\s*(?:(a\.?m\.?|p\.?m\.?|صباحاً|صباحا|مساءً|مساء|الظهر|العصر|الليل|ص|م)(?![\u0600-\u06FFa-z]))?(?!\d)',
+    );
+    for (final m in rx.allMatches(t)) {
+      final hasMinutes = m.group(2) != null;
+      final marker = (m.group(3) ?? '').replaceAll('.', '');
+      if (!hasMinutes && marker.isEmpty) continue; // bare numbers are too ambiguous
+      var h = int.tryParse(m.group(1)!) ?? -1;
+      final min = int.tryParse(m.group(2) ?? '0') ?? 0;
+      final isPm = marker == 'pm' || marker.startsWith('مساء') || marker == 'م' ||
+          marker == 'العصر' || marker == 'الليل' || (marker == 'الظهر' && h < 12);
+      final isAm = marker == 'am' || marker.startsWith('صباح') || marker == 'ص';
+      if (isPm && h < 12) h += 12;
+      if (isAm && h == 12) h = 0;
+      if (h < 0 || h > 23 || min < 0 || min > 59) continue;
+      return '${h.toString().padLeft(2, '0')}:${min.toString().padLeft(2, '0')}';
+    }
+    return null;
+  }
+
   Future<String> askAgent(String query, {double? lat, double? lon}) async {
     final qLower = query.toLowerCase();
     String actionTaken = '';
-    if ((qLower.contains('remind') || qLower.contains('exercise')) &&
-        (qLower.contains('set') || qLower.contains('add'))) {
-      final m = RegExp(r'\b(\d{2}:\d{2})\b').firstMatch(query);
-      final hhmm = m?.group(1) ?? '18:00';
+    final wantsReminder = (qLower.contains('remind') &&
+            (qLower.contains('set') || qLower.contains('add') || qLower.contains('remind me'))) ||
+        (qLower.contains('exercise') && (qLower.contains('set') || qLower.contains('add'))) ||
+        query.contains('ذكرني') ||
+        (query.contains('تذكير') && (query.contains('أضف') || query.contains('اضف')));
+    if (wantsReminder) {
+      final hhmm = parseTimeOfDay(query) ?? '18:00';
       final rems = await _readList(_kReminders);
       final remId = await _allocId();
       rems.add({'id': remId, 'title': query, 'time_hhmm': hhmm});
@@ -1668,9 +1813,20 @@ class LocalEngine {
 
     final context = {
       'location': {'lat': curLat, 'lon': curLon, 'gps_active': lat != null},
-      'unread_messages': msgs.where((m) => m['status'] == 'unread').take(15).toList(),
-      'appointments': appts.take(15).toList(),
-      'calls': calls.take(15).toList(),
+      'current_time': DateTime.now().toIso8601String().substring(0, 16),
+      'unread_messages': msgs
+          .where((m) => m['status'] == 'unread')
+          .toList()
+          .reversed
+          .take(15)
+          .map(_slimMessage)
+          .toList(),
+      'appointments': appts
+          .where((a) => (a['end_iso'] ?? '').toString().compareTo(
+                DateTime.now().toIso8601String().substring(0, 16)) >= 0)
+          .take(15)
+          .toList(),
+      'calls': calls.reversed.take(10).map(_slimCall).toList(),
       'life_goals': goals,
       'lifestyle_memory': lifestyle,
       'goal_alignment': goalJudgment,

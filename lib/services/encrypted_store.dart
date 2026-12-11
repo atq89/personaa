@@ -11,25 +11,28 @@ class EncryptedStore {
   static const _encPrefix = 'enc_v1:';
   static final AesGcm _cipher = AesGcm.with256bits();
   final SecureVault _vault;
-  SecretKey? _cachedKey;
+  Future<SecretKey>? _keyFuture;
 
   EncryptedStore(this._vault);
 
-  Future<SecretKey> _getMasterKey() async {
-    if (_cachedKey != null) return _cachedKey!;
+  /// Loads (or creates once) the master key. The future is shared so two
+  /// parallel first writes can never generate two different keys.
+  Future<SecretKey> _getMasterKey() => _keyFuture ??= _loadOrCreateKey();
+
+  Future<SecretKey> _loadOrCreateKey() async {
     final existing = await _vault.readSecret(_kMasterKeyName);
     if (existing.isNotEmpty) {
-      final bytes = base64Decode(existing);
-      if (bytes.length == 32) {
-        _cachedKey = SecretKey(bytes);
-        return _cachedKey!;
+      try {
+        final bytes = base64Decode(existing);
+        if (bytes.length == 32) return SecretKey(bytes);
+      } on FormatException {
+        // Corrupt key entry: fall through and create a fresh one.
       }
     }
     final rnd = Random.secure();
     final keyBytes = List<int>.generate(32, (_) => rnd.nextInt(256));
     await _vault.writeSecret(_kMasterKeyName, base64Encode(keyBytes));
-    _cachedKey = SecretKey(keyBytes);
-    return _cachedKey!;
+    return SecretKey(keyBytes);
   }
 
   Future<String?> readDecryptedString(String key) async {
@@ -44,13 +47,22 @@ class EncryptedStore {
     final parts = raw.substring(_encPrefix.length).split(':');
     if (parts.length != 3) return null;
     final secretKey = await _getMasterKey();
-    final box = SecretBox(
-      base64Decode(parts[1]),
-      nonce: base64Decode(parts[0]),
-      mac: Mac(base64Decode(parts[2])),
-    );
-    final clearBytes = await _cipher.decrypt(box, secretKey: secretKey);
-    return utf8.decode(clearBytes);
+    try {
+      final box = SecretBox(
+        base64Decode(parts[1]),
+        nonce: base64Decode(parts[0]),
+        mac: Mac(base64Decode(parts[2])),
+      );
+      final clearBytes = await _cipher.decrypt(box, secretKey: secretKey);
+      return utf8.decode(clearBytes);
+    } catch (_) {
+      // Key lost (e.g. Keystore reset) or entry corrupted: keep the unreadable
+      // blob aside instead of crashing every screen, and start this list fresh.
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString('${key}_unreadable', raw);
+      await prefs.remove(key);
+      return null;
+    }
   }
 
   Future<void> writeEncryptedString(String key, String plaintext) async {

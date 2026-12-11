@@ -57,12 +57,23 @@ class VoiceService {
 
   static Future<bool> _playAudioBytes(Uint8List bytes, String ext) async {
     if (bytes.isEmpty) return false;
+    final dir = Directory.systemTemp;
+    // Remove leftovers from interrupted playbacks so the cache never grows.
+    try {
+      final cutoff = DateTime.now().subtract(const Duration(minutes: 10));
+      for (final f in dir.listSync().whereType<File>()) {
+        final name = f.uri.pathSegments.isEmpty ? '' : f.uri.pathSegments.last;
+        if (name.startsWith('personaa_tts_') && f.statSync().modified.isBefore(cutoff)) {
+          f.deleteSync();
+        }
+      }
+    } catch (_) {}
     final file = File(
-      '${Directory.systemTemp.path}/personaa_tts_${DateTime.now().millisecondsSinceEpoch}.$ext',
+      '${dir.path}/personaa_tts_${DateTime.now().millisecondsSinceEpoch}.$ext',
     );
     await file.writeAsBytes(bytes, flush: true);
-    await _channel.invokeMethod('playFile', {'path': file.path});
-    return true;
+    final ok = await _channel.invokeMethod<bool>('playFile', {'path': file.path});
+    return ok ?? true;
   }
 
   static String _sanitizeForSpeech(String text) {

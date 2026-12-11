@@ -4,6 +4,7 @@ import '../models/assistant_models.dart';
 import 'api_client.dart';
 import 'app_i18n.dart';
 import 'device_bridge.dart';
+import 'local_engine.dart';
 import 'voice_service.dart';
 
 /// Shared voice command handler & interactive critical-message assistant.
@@ -21,9 +22,26 @@ class VoiceAssistant {
     await prefs.setString(_prefPassphrase, phrase.trim());
   }
 
-  static bool _isYes(String text) {
+  /// Whole-word/phrase match (Unicode aware) so "no" does not match "know",
+  /// "ok" does not match "book", and "لا" does not match "السلام".
+  static bool _hasPhrase(String text, List<String> phrases) {
     final lower = text.toLowerCase();
-    return const [
+    for (final p in phrases) {
+      final rx = RegExp(
+        '(?<![\\p{L}\\p{N}])${RegExp.escape(p)}(?![\\p{L}\\p{N}])',
+        unicode: true,
+      );
+      if (rx.hasMatch(lower)) return true;
+    }
+    return false;
+  }
+
+  static bool isYes(String text) => _isYes(text);
+  static bool isNo(String text) => _isNo(text);
+
+  static bool _isYes(String text) {
+    if (_isNo(text) && !_hasPhrase(text, const ['go ahead', 'send it'])) return false;
+    return _hasPhrase(text, const [
       'yes',
       'yeah',
       'yep',
@@ -47,12 +65,14 @@ class VoiceAssistant {
       'أرسل',
       'ارسل',
       'نفذ',
-    ].any((w) => lower.contains(w));
+      'اكيد',
+      'أكيد',
+      'طيب',
+    ]);
   }
 
   static bool _isNo(String text) {
-    final lower = text.toLowerCase();
-    return const [
+    return _hasPhrase(text, const [
       'no',
       'nope',
       'cancel',
@@ -66,7 +86,10 @@ class VoiceAssistant {
       'الغاء',
       'تخطي',
       'توقف',
-    ].any((w) => lower.contains(w));
+      'لاحقاً',
+      'لاحقا',
+      'مو الحين',
+    ]);
   }
 
   static Future<({bool ok, String cleaned})> _verifyPassphrase(
@@ -99,7 +122,10 @@ class VoiceAssistant {
     if (requirePassphraseForMutations) {
       final check = await _verifyPassphrase(trimmed);
       if (!check.ok) {
-        return 'Voice security check failed: say your voice passphrase first.';
+        return AppI18n.t(
+          'Voice security check failed: say your voice passphrase first.',
+          'فشل التحقق الصوتي: قل كلمة الأمان أولاً.',
+        );
       }
       trimmed = check.cleaned;
     }
@@ -120,7 +146,10 @@ class VoiceAssistant {
           .where((m) => m.priority == 'critical' && m.status == 'unread')
           .toList();
       if (critical.isEmpty) {
-        return 'You have no unread critical messages right now.';
+        return AppI18n.t(
+          'You have no unread critical messages right now.',
+          'لا توجد رسائل حرجة غير مقروءة حالياً.',
+        );
       }
       if (context.mounted && device != null) {
         await runInteractiveCriticalFlow(
@@ -131,7 +160,10 @@ class VoiceAssistant {
           totalCount: critical.length,
           skipFirstPrompt: true,
         );
-        return 'Handled critical message from ${critical.first.senderName}.';
+        return AppI18n.t(
+          'Handled critical message from ${critical.first.senderName}.',
+          'تمت معالجة الرسالة الحرجة من ${critical.first.senderName}.',
+        );
       }
     }
 
@@ -144,8 +176,11 @@ class VoiceAssistant {
       final target = openMatch.group(1)!.trim();
       final ok = await device.openInstalledApp(target);
       return ok
-          ? 'Opening $target...'
-          : 'Could not find an installed app matching "$target".';
+          ? AppI18n.t('Opening $target…', 'جارٍ فتح $target…')
+          : AppI18n.t(
+              'Could not find an installed app matching "$target".',
+              'لم أجد تطبيقاً مثبتاً باسم "$target".',
+            );
     }
 
     // 3. Send WhatsApp / Email / SMS to a contact (English & Arabic)
@@ -174,9 +209,13 @@ class VoiceAssistant {
           subject: 'Message',
           body: msgBody,
         );
-        return err ?? 'Opened $channel to send your message to $recipient.';
+        return err ??
+            AppI18n.t(
+              'Opened $channel to send your message to $recipient.',
+              'تم فتح $channel لإرسال رسالتك إلى $recipient.',
+            );
       }
-      return 'Could not open $channel.';
+      return AppI18n.t('Could not open $channel.', 'تعذر فتح $channel.');
     }
 
     return null;
@@ -200,39 +239,41 @@ class VoiceAssistant {
       subject: subject,
       body: body,
     );
-    if (err == null || !err.contains('No phone number') || !context.mounted) {
+    if (err == null || !device.lastMissingNumber || !context.mounted) {
       return err;
     }
 
     final numCtrl = TextEditingController();
+    final who = senderName.isEmpty ? address : senderName;
     final entered = await showDialog<String>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Number for ${senderName.isEmpty ? address : senderName}'),
+        title: Text(AppI18n.t('Number for $who', 'رقم $who')),
         content: TextField(
           controller: numCtrl,
           keyboardType: TextInputType.phone,
-          decoration: const InputDecoration(
-            labelText: 'Phone / WhatsApp Number',
-            hintText: 'e.g. 0501234567 or +966501234567',
-            border: OutlineInputBorder(),
+          autofocus: true,
+          decoration: InputDecoration(
+            labelText: AppI18n.t('Phone / WhatsApp number', 'رقم الجوال / واتساب'),
+            hintText: '0501234567 / +966501234567',
+            border: const OutlineInputBorder(),
           ),
         ),
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
+            child: Text(AppI18n.t('Cancel', 'إلغاء')),
           ),
           FilledButton(
             onPressed: () => Navigator.pop(ctx, numCtrl.text.trim()),
-            child: const Text('Save & Open'),
+            child: Text(AppI18n.t('Save & open', 'حفظ وفتح')),
           ),
         ],
       ),
     );
     Future.delayed(const Duration(milliseconds: 400), numCtrl.dispose);
     if (entered == null || entered.isEmpty) {
-      return 'Cancelled — no phone number entered.';
+      return AppI18n.t('Cancelled — no phone number entered.', 'تم الإلغاء — لم يتم إدخال رقم.');
     }
     await device.rememberPhoneNumber(
       senderName.isEmpty ? address : senderName,
@@ -254,7 +295,10 @@ class VoiceAssistant {
     required DeviceBridge device,
   }) async {
     final spoken = await device.listenVoiceCommand(
-      prompt: 'Speak command (goal, summary, open app, send message, weather...)',
+      prompt: AppI18n.t(
+        'Speak a command (goal, summary, open app, send message, weather…)',
+        'قل أمرك (هدف، ملخص، فتح تطبيق، إرسال رسالة، الطقس…)',
+      ),
     );
     if (spoken.isEmpty || !context.mounted) return;
 
@@ -268,24 +312,28 @@ class VoiceAssistant {
       return;
     }
 
-    final handled = await tryHandleCommand(
-      context,
-      command: spoken,
-      api: api,
-      device: device,
-      requirePassphraseForMutations: true,
-    );
     String reply;
-    if (handled != null) {
-      reply = handled;
-    } else {
-      final coords = await device.getCurrentCoordinates();
-      reply = await api.askAgent(
-        spoken,
-        lat: coords?.lat,
-        lon: coords?.lon,
+    try {
+      final handled = await tryHandleCommand(
+        context,
+        command: spoken,
+        api: api,
         device: device,
+        requirePassphraseForMutations: true,
       );
+      if (handled != null) {
+        reply = handled;
+      } else {
+        final coords = await device.getCurrentCoordinates();
+        reply = await api.askAgent(
+          spoken,
+          lat: coords?.lat,
+          lon: coords?.lon,
+          device: device,
+        );
+      }
+    } catch (e) {
+      reply = AppI18n.t('Sorry, I could not complete that: $e', 'عذراً، تعذر تنفيذ ذلك: $e');
     }
 
     await VoiceService.speak(reply, vault: api.local.vault, force: true);
@@ -293,15 +341,15 @@ class VoiceAssistant {
     await showDialog<void>(
       context: context,
       builder: (ctx) => AlertDialog(
-        title: Text('Voice: "$spoken"'),
-        content: SingleChildScrollView(child: Text(reply)),
+        title: Text('"$spoken"'),
+        content: SingleChildScrollView(child: SelectableText(reply)),
         actions: [
           TextButton(
             onPressed: () {
               VoiceService.stop();
               Navigator.pop(ctx);
             },
-            child: const Text('Close'),
+            child: Text(AppI18n.t('Close', 'إغلاق')),
           ),
           FilledButton.icon(
             onPressed: () {
@@ -310,7 +358,7 @@ class VoiceAssistant {
               runQuickVoiceCommand(context, api: api, device: device);
             },
             icon: const Icon(Icons.mic),
-            label: const Text('Ask Again'),
+            label: Text(AppI18n.t('Ask again', 'اسأل مجدداً')),
           ),
         ],
       ),
@@ -343,16 +391,23 @@ class VoiceAssistant {
               return;
             }
             if (session.finished) {
-              final created = await api.createGoal(
-                title: session.title,
-                category: session.category,
-                targetDate: session.targetDate,
-                reminderHhmm: session.reminderHhmm,
-                priority: session.priority,
-                horizon: session.horizon,
-              );
-              final doneMsg =
-                  'Added goal "${created.title}" (${created.priority}, ${created.horizon}) with reminder at ${created.reminderHhmm}.';
+              String doneMsg;
+              try {
+                final created = await api.createGoal(
+                  title: session.title,
+                  category: session.category,
+                  targetDate: session.targetDate,
+                  reminderHhmm: session.reminderHhmm,
+                  priority: session.priority,
+                  horizon: session.horizon,
+                );
+                doneMsg = AppI18n.t(
+                  'Added goal "${created.title}" (${created.priority}, ${created.horizon}) with a reminder at ${created.reminderHhmm}.',
+                  'تمت إضافة الهدف "${created.title}" مع تذكير يومي الساعة ${created.reminderHhmm}.',
+                );
+              } catch (e) {
+                doneMsg = AppI18n.t('Could not save the goal: $e', 'تعذر حفظ الهدف: $e');
+              }
               await VoiceService.speak(doneMsg, vault: api.local.vault, force: true);
               if (ctx.mounted) Navigator.pop(ctx);
               return;
@@ -363,7 +418,7 @@ class VoiceAssistant {
           }
 
           return AlertDialog(
-            title: const Text('Set Goal Step-by-Step'),
+            title: Text(AppI18n.t('New goal, step by step', 'هدف جديد خطوة بخطوة')),
             content: SingleChildScrollView(
               child: Column(
                 mainAxisSize: MainAxisSize.min,
@@ -385,9 +440,9 @@ class VoiceAssistant {
                   const SizedBox(height: 10),
                   TextField(
                     controller: inputCtrl,
-                    decoration: const InputDecoration(
-                      labelText: 'Or type answer...',
-                      border: OutlineInputBorder(),
+                    decoration: InputDecoration(
+                      labelText: AppI18n.t('Or type your answer…', 'أو اكتب إجابتك…'),
+                      border: const OutlineInputBorder(),
                     ),
                     onSubmitted: submit,
                   ),
@@ -401,11 +456,11 @@ class VoiceAssistant {
                   if (sp.isNotEmpty) await submit(sp);
                 },
                 icon: const Icon(Icons.mic),
-                label: const Text('Speak'),
+                label: Text(AppI18n.t('Speak', 'تحدث')),
               ),
               FilledButton(
                 onPressed: () => submit(inputCtrl.text),
-                child: const Text('Next'),
+                child: Text(AppI18n.t('Next', 'التالي')),
               ),
             ],
           );
@@ -431,18 +486,29 @@ class VoiceAssistant {
     _interactiveOpen = true;
     try {
       String stage = skipFirstPrompt ? 'confirm_action' : 'ask_summarize';
-      String summaryText =
-          'From ${msg.senderName}${msg.subject.isNotEmpty ? ' regarding ${msg.subject}' : ''}. '
-          'Summary: ${msg.needsSummary}. '
-          'Analysis: ${msg.analysis}. '
-          'Suggested ${msg.channel} reply: "${msg.suggestedReply}". '
-          'Should I go ahead and send it?';
+      bool busy = false;
+      final String summaryText = AppI18n.t(
+        'From ${msg.senderName}${msg.subject.isNotEmpty ? ' regarding ${msg.subject}' : ''}. '
+            'Summary: ${msg.needsSummary}. '
+            'Analysis: ${msg.analysis}. '
+            'Suggested ${msg.channel} reply: "${msg.suggestedReply}". '
+            'Should I go ahead and send it?',
+        'من ${msg.senderName}${msg.subject.isNotEmpty ? ' بخصوص ${msg.subject}' : ''}. '
+            'الملخص: ${msg.needsSummary}. '
+            'التحليل: ${msg.analysis}. '
+            'الرد المقترح: "${msg.suggestedReply}". '
+            'هل أرسله؟',
+      );
 
       if (!skipFirstPrompt) {
         await VoiceService.speak(
-          'You have $totalCount critical message${totalCount > 1 ? 's' : ''}. '
-          'Latest from ${msg.senderName}. '
-          'Tell me if you want me to summarize it for you and take action.',
+          AppI18n.t(
+            'You have $totalCount critical message${totalCount > 1 ? 's' : ''}. '
+                'Latest from ${msg.senderName}. '
+                'Tell me if you want me to summarize it for you and take action.',
+            'لديك $totalCount رسالة حرجة. آخرها من ${msg.senderName}. '
+                'هل تريد أن ألخصها وأقترح إجراء؟',
+          ),
           vault: api.local.vault,
           force: true,
         );
@@ -456,14 +522,32 @@ class VoiceAssistant {
         builder: (ctx) => StatefulBuilder(
           builder: (ctx, setLocal) {
             Future<void> approveAndSend() async {
-              final sentVia = await api.sendReply(
-                msg.id,
-                msg.suggestedReply,
-                message: msg,
-              );
+              if (busy) return;
+              busy = true;
+              setLocal(() {});
+              String sentVia;
+              try {
+                sentVia = await api.sendReply(
+                  msg.id,
+                  msg.suggestedReply,
+                  message: msg,
+                );
+              } catch (e) {
+                busy = false;
+                if (ctx.mounted) setLocal(() {});
+                await VoiceService.speak(
+                  AppI18n.t('Sending failed: $e', 'فشل الإرسال: $e'),
+                  vault: api.local.vault,
+                  force: true,
+                );
+                return;
+              }
               if (sentVia == 'smtp' || sentVia == 'gmail') {
                 await VoiceService.speak(
-                  'Sent ${msg.channel} reply directly to ${msg.senderName}.',
+                  AppI18n.t(
+                    'Sent ${msg.channel} reply directly to ${msg.senderName}.',
+                    'تم إرسال الرد مباشرة إلى ${msg.senderName}.',
+                  ),
                   vault: api.local.vault,
                   force: true,
                 );
@@ -487,7 +571,11 @@ class VoiceAssistant {
                       subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
                       body: msg.suggestedReply,
                     );
-              final msgDone = err ?? 'Sent ${msg.channel} to ${msg.senderName}.';
+              final msgDone = err ??
+                  AppI18n.t(
+                    'Opened ${msg.channel} to ${msg.senderName}.',
+                    'تم فتح ${msg.channel} إلى ${msg.senderName}.',
+                  );
               await VoiceService.speak(msgDone, vault: api.local.vault, force: true);
               if (ctx.mounted) Navigator.pop(ctx);
             }
@@ -501,12 +589,16 @@ class VoiceAssistant {
             Future<void> listenReply() async {
               final spoken = await device.listenVoiceCommand(
                 prompt: stage == 'ask_summarize'
-                    ? 'Say "Yes, summarize" or "Cancel"...'
-                    : 'Say "Go ahead" to send, or "No" to cancel...',
+                    ? AppI18n.t('Say "Yes, summarize" or "Cancel"…', 'قل "نعم لخص" أو "إلغاء"…')
+                    : AppI18n.t('Say "Go ahead" to send, or "No" to cancel…', 'قل "أرسل" للإرسال أو "لا" للإلغاء…'),
               );
               if (spoken.isEmpty) return;
               if (_isNo(spoken)) {
-                await VoiceService.speak('Okay, cancelled.', vault: api.local.vault, force: true);
+                await VoiceService.speak(
+                  AppI18n.t('Okay, cancelled.', 'حسناً، تم الإلغاء.'),
+                  vault: api.local.vault,
+                  force: true,
+                );
                 if (ctx.mounted) Navigator.pop(ctx);
                 return;
               }
@@ -519,7 +611,10 @@ class VoiceAssistant {
                   final check = await _verifyPassphrase(spoken);
                   if (!check.ok) {
                     await VoiceService.speak(
-                      'Please include your voice passphrase to confirm sending.',
+                      AppI18n.t(
+                        'Please include your voice passphrase to confirm sending.',
+                        'يرجى قول كلمة الأمان لتأكيد الإرسال.',
+                      ),
                       vault: api.local.vault,
                       force: true,
                     );
@@ -533,15 +628,19 @@ class VoiceAssistant {
             return AlertDialog(
               title: Text(
                 stage == 'ask_summarize'
-                    ? 'Critical Message Alert ($totalCount)'
-                    : 'Confirm Action — ${msg.senderName}',
+                    ? AppI18n.t('Critical message ($totalCount)', 'رسالة حرجة ($totalCount)')
+                    : AppI18n.t('Confirm — ${msg.senderName}', 'تأكيد — ${msg.senderName}'),
               ),
               content: SingleChildScrollView(
                 child: Text(
                   stage == 'ask_summarize'
-                      ? 'You have $totalCount critical message(s).\n'
-                          'Latest from ${msg.senderName}.\n\n'
-                          'Want me to summarize it and suggest an action?'
+                      ? AppI18n.t(
+                          'You have $totalCount critical message(s).\n'
+                              'Latest from ${msg.senderName}.\n\n'
+                              'Want me to summarize it and suggest an action?',
+                          'لديك $totalCount رسالة حرجة.\nآخرها من ${msg.senderName}.\n\n'
+                              'هل تريد ملخصاً وإجراءً مقترحاً؟',
+                        )
                       : summaryText,
                 ),
               ),
@@ -551,22 +650,22 @@ class VoiceAssistant {
                     VoiceService.stop();
                     Navigator.pop(ctx);
                   },
-                  child: const Text('Not Now'),
+                  child: Text(AppI18n.t('Not now', 'لاحقاً')),
                 ),
                 OutlinedButton.icon(
-                  onPressed: listenReply,
+                  onPressed: busy ? null : listenReply,
                   icon: const Icon(Icons.mic),
-                  label: const Text('Reply by Voice'),
+                  label: Text(AppI18n.t('Answer by voice', 'رد بالصوت')),
                 ),
                 if (stage == 'ask_summarize')
                   FilledButton(
                     onPressed: summarizeNow,
-                    child: const Text('Summarize'),
+                    child: Text(AppI18n.t('Summarize', 'لخص')),
                   )
                 else
                   FilledButton(
-                    onPressed: approveAndSend,
-                    child: const Text('Go Ahead & Send'),
+                    onPressed: busy ? null : approveAndSend,
+                    child: Text(AppI18n.t('Send', 'إرسال')),
                   ),
               ],
             );
@@ -674,9 +773,12 @@ class GoalDraftSession {
             ? const ['07:00', '09:00', '18:00', '20:00', 'إلغاء']
             : const ['07:00', '09:00', '18:00', '20:00', 'Cancel'];
       case GoalStep.targetDate:
+        final now = DateTime.now();
+        final yearEnd = '${now.month == 12 ? now.year + 1 : now.year}-12-31';
+        final in3m = DateTime(now.year, now.month + 3, now.day).toIso8601String().substring(0, 10);
         return AppI18n.isAr
-            ? const ['لا', '2026-12-31', 'إلغاء']
-            : const ['None', '2026-12-31', 'Cancel'];
+            ? ['لا', in3m, yearEnd, 'إلغاء']
+            : ['None', in3m, yearEnd, 'Cancel'];
     }
   }
 
@@ -687,7 +789,7 @@ class GoalDraftSession {
     if (trimmed.isEmpty) return currentPrompt;
     if (lower == 'cancel' || lower == 'stop' || lower == 'إلغاء' || lower == 'الغاء') {
       cancelled = true;
-      return 'Cancelled creating the goal.';
+      return AppI18n.t('Cancelled creating the goal.', 'تم إلغاء إنشاء الهدف.');
     }
 
     switch (step) {
@@ -706,7 +808,10 @@ class GoalDraftSession {
         } else if (lower.contains('person') || lower.contains('شخص')) {
           category = 'personal';
         } else {
-          return 'Please pick one category: Health, Career, Finance, or Personal (or say Cancel).';
+          return AppI18n.t(
+            'Please pick one category: Health, Career, Finance, or Personal (or say Cancel).',
+            'اختر تصنيفاً: صحة، عمل، مالي، أو شخصي (أو قل إلغاء).',
+          );
         }
         step = GoalStep.priority;
         return currentPrompt;
@@ -721,7 +826,10 @@ class GoalDraftSession {
         } else if (lower.contains('fun') || lower.contains('low') || lower.contains('ترفيه')) {
           priority = 'fun';
         } else {
-          return 'Please pick criticality: Critical, Serious, Good to do, or Fun.';
+          return AppI18n.t(
+            'Please pick criticality: Critical, Serious, Good to do, or Fun.',
+            'اختر الأهمية: حرج، مهم، جيد، أو ترفيه.',
+          );
         }
         step = GoalStep.horizon;
         return currentPrompt;
@@ -738,26 +846,36 @@ class GoalDraftSession {
         } else if (lower.contains('life') || lower.contains('long') || lower.contains('حيا')) {
           horizon = 'lifetime';
         } else {
-          return 'Please pick timeline: Daily, Weekly, Monthly, Yearly, or Lifetime.';
+          return AppI18n.t(
+            'Please pick timeline: Daily, Weekly, Monthly, Yearly, or Lifetime.',
+            'اختر الإطار الزمني: يومي، أسبوعي، شهري، سنوي، أو حياتي.',
+          );
         }
         step = GoalStep.reminder;
         return currentPrompt;
 
       case GoalStep.reminder:
-        final m = RegExp(r'\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\b', caseSensitive: false)
-            .firstMatch(lower);
-        if (m == null) {
-          return 'Please give a time like 08:00, 18:00, or 6 pm.';
+        var parsed = LocalEngine.parseTimeOfDay(trimmed);
+        if (parsed == null) {
+          // Accept a bare hour ("7", "٧") as that hour of the day.
+          const arDigits = '٠١٢٣٤٥٦٧٨٩';
+          var t = trimmed;
+          for (var i = 0; i < 10; i++) {
+            t = t.replaceAll(arDigits[i], '$i');
+          }
+          final bare = RegExp(r'^\D*(\d{1,2})\D*$').firstMatch(t);
+          final h = int.tryParse(bare?.group(1) ?? '');
+          if (h != null && h >= 0 && h <= 23) {
+            parsed = '${h.toString().padLeft(2, '0')}:00';
+          }
         }
-        var h = int.tryParse(m.group(1) ?? '') ?? 9;
-        final min = int.tryParse(m.group(2) ?? '0') ?? 0;
-        final ap = (m.group(3) ?? '').toLowerCase();
-        if (ap == 'pm' && h < 12) h += 12;
-        if (ap == 'am' && h == 12) h = 0;
-        if (h < 0 || h > 23 || min < 0 || min > 59) {
-          return 'Invalid time. Try 08:00 or 18:00.';
+        if (parsed == null) {
+          return AppI18n.t(
+            'Please give a time like 08:00, 18:00, or 6 pm.',
+            'أدخل وقتاً مثل 08:00 أو 18:00 أو 6 مساءً.',
+          );
         }
-        reminderHhmm = '${h.toString().padLeft(2, '0')}:${min.toString().padLeft(2, '0')}';
+        reminderHhmm = parsed;
         step = GoalStep.targetDate;
         return currentPrompt;
 

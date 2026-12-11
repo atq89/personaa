@@ -3,11 +3,11 @@ import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 import 'screens/agent_screen.dart';
 import 'screens/calendar_screen.dart';
-import 'screens/calls_screen.dart';
 import 'screens/goals_screen.dart';
 import 'screens/inbox_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/setup_wizard_screen.dart';
+import 'screens/today_screen.dart';
 import 'models/assistant_models.dart';
 import 'services/api_client.dart';
 import 'services/app_i18n.dart';
@@ -23,6 +23,56 @@ void main() {
 class PersonalAssistantApp extends StatelessWidget {
   const PersonalAssistantApp({super.key});
 
+  static ThemeData _theme(Brightness b) {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: const Color(0xFF3949AB),
+      brightness: b,
+    );
+    return ThemeData(
+      colorScheme: scheme,
+      useMaterial3: true,
+      scaffoldBackgroundColor: b == Brightness.light
+          ? const Color(0xFFF6F7FB)
+          : scheme.surface,
+      appBarTheme: AppBarThemeData(
+        centerTitle: false,
+        elevation: 0,
+        scrolledUnderElevation: 1,
+        backgroundColor: b == Brightness.light ? const Color(0xFFF6F7FB) : scheme.surface,
+      ),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: b == Brightness.light ? Colors.white : scheme.surfaceContainer,
+        margin: EdgeInsets.zero,
+        shape: RoundedRectangleBorder(
+          borderRadius: const BorderRadius.all(Radius.circular(18)),
+          side: BorderSide(color: scheme.outlineVariant.withValues(alpha: 0.5)),
+        ),
+      ),
+      inputDecorationTheme: InputDecorationThemeData(
+        filled: true,
+        fillColor: b == Brightness.light ? Colors.white : scheme.surfaceContainerHigh,
+        border: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(14),
+          borderSide: BorderSide(color: scheme.outlineVariant),
+        ),
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
+      ),
+      chipTheme: ChipThemeData(
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+      ),
+      navigationBarTheme: NavigationBarThemeData(
+        height: 68,
+        labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+        indicatorColor: scheme.primaryContainer,
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<String>(
@@ -30,16 +80,9 @@ class PersonalAssistantApp extends StatelessWidget {
       builder: (_, _, _) => MaterialApp(
         title: 'Personaa',
         debugShowCheckedModeBanner: false,
-        theme: ThemeData(
-          colorSchemeSeed: Colors.indigo,
-          useMaterial3: true,
-          cardTheme: const CardThemeData(
-            elevation: 1,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.all(Radius.circular(14)),
-            ),
-          ),
-        ),
+        theme: _theme(Brightness.light),
+        darkTheme: _theme(Brightness.dark),
+        themeMode: ThemeMode.system,
         builder: (ctx, child) => Directionality(
           textDirection: AppI18n.direction,
           child: child ?? const SizedBox.shrink(),
@@ -59,11 +102,17 @@ class AssistantShell extends StatefulWidget {
 
 class _AssistantShellState extends State<AssistantShell>
     with WidgetsBindingObserver {
+  /// Leaving the app briefly (voice input, WhatsApp, file picker, contacts)
+  /// should not force a fingerprint every time; lock after this much time away.
+  static const Duration _lockGrace = Duration(seconds: 60);
+
   int _index = 0;
   bool _ready = false;
   bool _needsSetup = false;
   bool _locked = false;
   bool _appLockEnabled = true;
+  bool _authInProgress = false;
+  DateTime? _pausedAt;
   String? _lockError;
   final LocalAuthentication _auth = LocalAuthentication();
   final ApiClient _api = ApiClient();
@@ -106,14 +155,22 @@ class _AssistantShellState extends State<AssistantShell>
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.paused && _appLockEnabled && !_needsSetup) {
-      if (mounted) setState(() => _locked = true);
-    } else if (state == AppLifecycleState.resumed && _locked) {
-      _unlock();
+    if (_needsSetup || !_appLockEnabled || _authInProgress) return;
+    if (state == AppLifecycleState.paused) {
+      _pausedAt ??= DateTime.now();
+    } else if (state == AppLifecycleState.resumed) {
+      final away = _pausedAt == null ? Duration.zero : DateTime.now().difference(_pausedAt!);
+      _pausedAt = null;
+      if (_locked || away >= _lockGrace) {
+        if (mounted) setState(() => _locked = true);
+        _unlock();
+      }
     }
   }
 
   Future<void> _unlock() async {
+    if (_authInProgress) return;
+    _authInProgress = true;
     try {
       final supported = await _auth.isDeviceSupported();
       if (!supported) {
@@ -121,7 +178,10 @@ class _AssistantShellState extends State<AssistantShell>
         return;
       }
       final ok = await _auth.authenticate(
-        localizedReason: 'Unlock Personaa to view your messages, calls, and devices',
+        localizedReason: AppI18n.t(
+          'Unlock Personaa to view your messages, calls, and devices',
+          'افتح بيرسونا لعرض رسائلك ومكالماتك',
+        ),
         options: const AuthenticationOptions(biometricOnly: false, stickyAuth: true),
       );
       if (ok && mounted) {
@@ -152,6 +212,9 @@ class _AssistantShellState extends State<AssistantShell>
       } else {
         setState(() => _lockError = e.message ?? e.code);
       }
+    } finally {
+      _authInProgress = false;
+      _pausedAt = null;
     }
   }
 
@@ -175,12 +238,41 @@ class _AssistantShellState extends State<AssistantShell>
         }
       }
     } catch (_) {
+      // PC server unreachable: fall back to what this phone knows locally.
+      AssistantProfile? local;
+      try {
+        local = await _api.local.fetchProfile();
+      } catch (_) {}
       if (!mounted) return;
+      final done = local?.setupCompleted ?? false;
+      _appLockEnabled = local?.appLockEnabled ?? true;
       setState(() {
-        _needsSetup = true;
+        _needsSetup = !done;
+        _locked = done && _appLockEnabled;
         _ready = true;
       });
+      if (done) {
+        _sync.start();
+        if (_locked) _unlock();
+      }
     }
+  }
+
+  Future<void> _openSettings() async {
+    await Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => SettingsScreen(api: _api, device: _device, sync: _sync),
+      ),
+    );
+    try {
+      final p = await _api.local.fetchProfile();
+      _appLockEnabled = p.appLockEnabled;
+    } catch (_) {}
+    if (mounted) setState(() {});
+  }
+
+  void _goTo(int index) {
+    if (mounted) setState(() => _index = index);
   }
 
   @override
@@ -209,32 +301,27 @@ class _AssistantShellState extends State<AssistantShell>
             child: Column(
               mainAxisSize: MainAxisSize.min,
               children: [
-                const PersonaaLogo(size: 56),
-                const SizedBox(height: 16),
+                const PersonaaLogo(size: 64),
+                const SizedBox(height: 20),
                 Text(
                   AppI18n.t(
-                    'Personaa is locked.\nBackground call & message sync remains active.',
+                    'Personaa is locked.\nBackground call & message sync stays active.',
                     'تطبيق بيرسونا مقفل.\nالمزامنة في الخلفية ما زالت نشطة.',
                   ),
                   textAlign: TextAlign.center,
                 ),
-                const SizedBox(height: 20),
+                const SizedBox(height: 24),
                 FilledButton.icon(
                   onPressed: _unlock,
-                  icon: const Icon(Icons.lock_open),
-                  label: Text(
-                    AppI18n.t(
-                      'Unlock with Biometrics / PIN',
-                      'فتح بالبصمة / رمز الهاتف',
-                    ),
-                  ),
+                  icon: const Icon(Icons.fingerprint),
+                  label: Text(AppI18n.t('Unlock', 'فتح القفل')),
                 ),
                 if (_lockError != null) ...[
                   const SizedBox(height: 12),
                   Text(
                     _lockError!,
                     textAlign: TextAlign.center,
-                    style: const TextStyle(color: Colors.redAccent, fontSize: 12),
+                    style: TextStyle(color: Theme.of(context).colorScheme.error, fontSize: 12),
                   ),
                 ],
               ],
@@ -244,66 +331,86 @@ class _AssistantShellState extends State<AssistantShell>
       );
     }
 
-    final pages = [
-      AgentScreen(api: _api, device: _device),
-      InboxScreen(api: _api, device: _device, sync: _sync),
-      CallsScreen(api: _api, device: _device, sync: _sync),
-      CalendarScreen(api: _api, device: _device, sync: _sync),
-      GoalsScreen(api: _api),
-      SettingsScreen(api: _api, device: _device, sync: _sync),
-    ];
+    final Widget page;
+    switch (_index) {
+      case 1:
+        page = InboxScreen(api: _api, device: _device, sync: _sync);
+      case 2:
+        page = AgentScreen(api: _api, device: _device);
+      case 3:
+        page = CalendarScreen(api: _api, device: _device, sync: _sync);
+      case 4:
+        page = GoalsScreen(api: _api, device: _device, sync: _sync);
+      default:
+        page = TodayScreen(
+          api: _api,
+          device: _device,
+          sync: _sync,
+          onOpenTab: _goTo,
+          onOpenSettings: _openSettings,
+        );
+    }
 
     return Scaffold(
       appBar: AppBar(
         title: const PersonaaLogo(size: 30),
         actions: [
-          IconButton(
-            tooltip: AppI18n.t('Quick Voice Command', 'أمر صوتي سريع'),
-            onPressed: () => VoiceAssistant.runQuickVoiceCommand(
-              context,
-              api: _api,
-              device: _device,
-            ),
-            icon: const Icon(Icons.mic),
-          ),
           ValueListenableBuilder<String>(
             valueListenable: _sync.statusText,
             builder: (_, status, _) => TextButton.icon(
               onPressed: _sync.syncNow,
               icon: const Icon(Icons.sync, size: 18),
-              label: Text(status),
+              label: Text(
+                status.isEmpty ? AppI18n.t('Sync', 'مزامنة') : status,
+                style: const TextStyle(fontSize: 12),
+              ),
             ),
+          ),
+          IconButton(
+            tooltip: AppI18n.t('Quick voice command', 'أمر صوتي سريع'),
+            onPressed: () => VoiceAssistant.runQuickVoiceCommand(
+              context,
+              api: _api,
+              device: _device,
+            ),
+            icon: const Icon(Icons.mic_none),
+          ),
+          IconButton(
+            tooltip: AppI18n.t('Settings', 'الإعدادات'),
+            onPressed: _openSettings,
+            icon: const Icon(Icons.settings_outlined),
           ),
         ],
       ),
-      body: pages[_index],
+      body: SafeArea(top: false, child: page),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
-        onDestinationSelected: (i) => setState(() => _index = i),
+        onDestinationSelected: _goTo,
         destinations: [
           NavigationDestination(
-            icon: const Icon(Icons.smart_toy),
-            label: AppI18n.t('Agent', 'المساعد'),
+            icon: const Icon(Icons.wb_sunny_outlined),
+            selectedIcon: const Icon(Icons.wb_sunny),
+            label: AppI18n.t('Today', 'اليوم'),
           ),
           NavigationDestination(
-            icon: const Icon(Icons.inbox),
-            label: AppI18n.t('Inbox', 'الرسائل'),
+            icon: const Icon(Icons.inbox_outlined),
+            selectedIcon: const Icon(Icons.inbox),
+            label: AppI18n.t('Inbox', 'الوارد'),
           ),
           NavigationDestination(
-            icon: const Icon(Icons.call),
-            label: AppI18n.t('Calls', 'المكالمات'),
+            icon: const Icon(Icons.auto_awesome_outlined),
+            selectedIcon: const Icon(Icons.auto_awesome),
+            label: AppI18n.t('Assistant', 'المساعد'),
           ),
           NavigationDestination(
-            icon: const Icon(Icons.calendar_month),
+            icon: const Icon(Icons.calendar_month_outlined),
+            selectedIcon: const Icon(Icons.calendar_month),
             label: AppI18n.t('Calendar', 'التقويم'),
           ),
           NavigationDestination(
-            icon: const Icon(Icons.flag),
+            icon: const Icon(Icons.flag_outlined),
+            selectedIcon: const Icon(Icons.flag),
             label: AppI18n.t('Goals', 'الأهداف'),
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.settings),
-            label: AppI18n.t('Settings', 'الإعدادات'),
           ),
         ],
       ),

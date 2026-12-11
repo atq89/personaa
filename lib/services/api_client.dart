@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
+import 'app_i18n.dart';
 import 'device_bridge.dart';
 import 'gemini_models.dart';
 import 'local_engine.dart';
@@ -19,14 +20,104 @@ class ApiClient {
 
   bool get isStandalone => baseUrl.trim().isEmpty;
 
+  /// Accepts what people actually paste ("abc.trycloudflare.com/", spaces,
+  /// missing https://) and returns a clean base URL without trailing slash.
+  static String normalizeUrl(String raw) {
+    var u = raw.trim().replaceAll(RegExp(r'\s+'), '');
+    if (u.isEmpty) return '';
+    if (!RegExp(r'^https?://', caseSensitive: false).hasMatch(u)) {
+      final isLocal = RegExp(r'^(localhost|127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)').hasMatch(u);
+      u = '${isLocal ? 'http' : 'https'}://$u';
+    }
+    return u.replaceAll(RegExp(r'/+$'), '');
+  }
+
+  String get _base => normalizeUrl(baseUrl);
+
+  /// Reads the pairing QR shown by start_pc_server.bat:
+  /// personaa://pair?url=...&token=...  (JSON {"url":..,"token":..} also accepted).
+  static ({String url, String token})? parsePairingCode(String raw) {
+    final text = raw.trim();
+    if (text.isEmpty) return null;
+    String url = '';
+    String token = '';
+    if (text.startsWith('{')) {
+      try {
+        final m = jsonDecode(text);
+        if (m is Map) {
+          url = (m['url'] ?? '').toString();
+          token = (m['token'] ?? '').toString();
+        }
+      } catch (_) {}
+    } else {
+      final uri = Uri.tryParse(text);
+      if (uri != null && uri.scheme == 'personaa' && uri.host == 'pair') {
+        url = uri.queryParameters['url'] ?? '';
+        token = uri.queryParameters['token'] ?? '';
+      }
+    }
+    url = normalizeUrl(url);
+    if (!url.startsWith('http') || token.trim().isEmpty) return null;
+    return (url: url, token: token.trim());
+  }
+
+  /// Scans the PC's pairing QR, saves URL + token and tests the connection.
+  /// Returns a message for the user, or null when the scan was cancelled.
+  Future<({bool ok, String message})?> pairWithQr(DeviceBridge device) async {
+    final raw = await device.scanQrCode();
+    if (raw.isEmpty) return null;
+    final code = parsePairingCode(raw);
+    if (code == null) {
+      return (
+        ok: false,
+        message: AppI18n.t(
+          'This is not a Personaa pairing code. Scan the QR shown by start_pc_server.bat.',
+          'هذا ليس رمز ربط بيرسونا. امسح الرمز الذي يظهره start_pc_server.bat.',
+        ),
+      );
+    }
+    await saveConnectionSettings(code.url, token: code.token);
+    final res = await testBackendConnection();
+    return (ok: res['ok'] == true, message: (res['detail'] ?? '').toString());
+  }
+
+  /// Turns HTTP failures into a message a user can act on.
+  static String describeHttpError(String what, int code) {
+    switch (code) {
+      case 401:
+      case 403:
+        return '$what: the PC Server rejected the API token (X-PA-Token). Copy the token shown in the server window into Settings.';
+      case 404:
+        return '$what: endpoint not found. Restart start_pc_server.bat so the PC Server is up to date.';
+      case 502:
+      case 503:
+      case 504:
+      case 521:
+      case 523:
+      case 530:
+        return '$what: the PC Server or its tunnel is offline (HTTP $code). Start start_pc_server.bat and paste the new tunnel URL if it changed.';
+      default:
+        return '$what failed (HTTP $code).';
+    }
+  }
+
+  Never _fail(String what, http.Response res) {
+    var detail = '';
+    try {
+      final body = jsonDecode(res.body);
+      if (body is Map && body['error'] != null) detail = ' ${body['error']}';
+    } catch (_) {}
+    throw Exception('${describeHttpError(what, res.statusCode)}$detail');
+  }
+
   Future<void> loadSavedSettings() async {
     final prefs = await SharedPreferences.getInstance();
-    baseUrl = prefs.getString('backend_url') ?? '';
+    baseUrl = normalizeUrl(prefs.getString('backend_url') ?? '');
     apiToken = prefs.getString('api_token') ?? '';
   }
 
   Future<void> saveConnectionSettings(String url, {String? token}) async {
-    baseUrl = url.trim();
+    baseUrl = normalizeUrl(url);
     if (token != null) {
       apiToken = token.trim();
     }
@@ -45,7 +136,7 @@ class ApiClient {
     }
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/health'), headers: _headers)
+          .get(Uri.parse('$_base/health'), headers: _headers)
           .timeout(const Duration(seconds: 6));
       if (res.statusCode == 200) {
         try {
@@ -64,9 +155,9 @@ class ApiClient {
         } catch (_) {}
         return {'ok': true, 'detail': 'Connected to Private PC Server!'};
       }
-      return {'ok': false, 'detail': 'Server returned HTTP ${res.statusCode}'};
+      return {'ok': false, 'detail': describeHttpError('Connection test', res.statusCode)};
     } catch (e) {
-      return {'ok': false, 'detail': 'Cannot reach $baseUrl ($e)'};
+      return {'ok': false, 'detail': 'Cannot reach $_base. Check the URL, your internet, and that start_pc_server.bat is running. ($e)'};
     }
   }
 
@@ -111,10 +202,10 @@ class ApiClient {
   Future<AssistantProfile> fetchProfile() async {
     if (isStandalone) return local.fetchProfile();
     final res = await http
-        .get(Uri.parse('$baseUrl/profile'), headers: _headers)
+        .get(Uri.parse('$_base/profile'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to load profile (${res.statusCode})');
+      _fail('Load profile', res);
     }
     return AssistantProfile.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
@@ -124,13 +215,13 @@ class ApiClient {
     await local.updateProfile(fields);
     final res = await http
         .put(
-          Uri.parse('$baseUrl/profile'),
+          Uri.parse('$_base/profile'),
           headers: _headers,
           body: jsonEncode(fields),
         )
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to update profile (${res.statusCode})');
+      _fail('Update profile', res);
     }
     return AssistantProfile.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
@@ -138,10 +229,10 @@ class ApiClient {
   Future<List<AssistantMessage>> fetchMessages() async {
     if (isStandalone) return local.fetchMessages();
     final res = await http
-        .get(Uri.parse('$baseUrl/messages'), headers: _headers)
+        .get(Uri.parse('$_base/messages'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to load messages (${res.statusCode})');
+      _fail('Load messages', res);
     }
     final list = jsonDecode(res.body) as List<dynamic>;
     return list
@@ -169,7 +260,7 @@ class ApiClient {
     }
     final res = await http
         .post(
-          Uri.parse('$baseUrl/messages/ingest'),
+          Uri.parse('$_base/messages/ingest'),
           headers: _headers,
           body: jsonEncode({
             'channel': channel,
@@ -180,9 +271,10 @@ class ApiClient {
             'external_id': externalId,
           }),
         )
-        .timeout(const Duration(seconds: 25));
+        // Local LLM analysis on the PC can take up to ~60s.
+        .timeout(const Duration(seconds: 75));
     if (res.statusCode != 200) {
-      throw Exception('Failed to analyze message (${res.statusCode})');
+      _fail('Analyze message', res);
     }
     return AssistantMessage.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
@@ -205,7 +297,7 @@ class ApiClient {
     }
     final res = await http
         .post(
-          Uri.parse('$baseUrl/messages/ingest-voice'),
+          Uri.parse('$_base/messages/ingest-voice'),
           headers: _headers,
           body: jsonEncode({
             'channel': channel,
@@ -217,7 +309,7 @@ class ApiClient {
         )
         .timeout(const Duration(seconds: 30));
     if (res.statusCode != 200) {
-      throw Exception('Failed to transcribe voice message (${res.statusCode})');
+      _fail('Transcribe voice message', res);
     }
     return AssistantMessage.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
@@ -246,13 +338,13 @@ class ApiClient {
     }
     final res = await http
         .post(
-          Uri.parse('$baseUrl/messages/$messageId/send'),
+          Uri.parse('$_base/messages/$messageId/send'),
           headers: _headers,
           body: jsonEncode({'reply_text': replyText}),
         )
         .timeout(const Duration(seconds: 20));
     if (res.statusCode != 200) {
-      throw Exception('Failed to send reply (${res.statusCode})');
+      _fail('Send reply', res);
     }
     try {
       final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -266,23 +358,23 @@ class ApiClient {
     if (isStandalone) return local.updateMessagePriority(messageId, priority);
     final res = await http
         .patch(
-          Uri.parse('$baseUrl/messages/$messageId'),
+          Uri.parse('$_base/messages/$messageId'),
           headers: _headers,
           body: jsonEncode({'priority': priority}),
         )
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to update message priority (${res.statusCode})');
+      _fail('Update message priority', res);
     }
   }
 
   Future<List<CallLogEntry>> fetchCalls() async {
     if (isStandalone) return local.fetchCalls();
     final res = await http
-        .get(Uri.parse('$baseUrl/calls'), headers: _headers)
+        .get(Uri.parse('$_base/calls'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to load calls (${res.statusCode})');
+      _fail('Load calls', res);
     }
     final list = jsonDecode(res.body) as List<dynamic>;
     return list
@@ -293,10 +385,10 @@ class ApiClient {
   Future<List<AppointmentEntry>> fetchAppointments() async {
     if (isStandalone) return local.fetchAppointments();
     final res = await http
-        .get(Uri.parse('$baseUrl/appointments'), headers: _headers)
+        .get(Uri.parse('$_base/appointments'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to load appointments (${res.statusCode})');
+      _fail('Load appointments', res);
     }
     final list = jsonDecode(res.body) as List<dynamic>;
     return list
@@ -322,7 +414,7 @@ class ApiClient {
     }
     final res = await http
         .post(
-          Uri.parse('$baseUrl/appointments'),
+          Uri.parse('$_base/appointments'),
           headers: _headers,
           body: jsonEncode({
             'title': title,
@@ -393,7 +485,7 @@ class ApiClient {
 
     final res = await http
         .post(
-          Uri.parse('$baseUrl/agent/ask'),
+          Uri.parse('$_base/agent/ask'),
           headers: _headers,
           body: jsonEncode({
             'query': query,
@@ -414,9 +506,9 @@ class ApiClient {
             if (contactsSummary.isNotEmpty) 'phone_contacts': contactsSummary,
           }),
         )
-        .timeout(const Duration(seconds: 60));
+        .timeout(const Duration(seconds: 90));
     if (res.statusCode != 200) {
-      throw Exception('Agent request failed (${res.statusCode})');
+      _fail('Agent request', res);
     }
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     final rem = data['reminder'];
@@ -434,10 +526,10 @@ class ApiClient {
   Future<List<LifeGoal>> fetchGoals() async {
     if (isStandalone) return local.fetchGoals();
     final res = await http
-        .get(Uri.parse('$baseUrl/goals'), headers: _headers)
+        .get(Uri.parse('$_base/goals'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to load goals (${res.statusCode})');
+      _fail('Load goals', res);
     }
     final list = jsonDecode(res.body) as List<dynamic>;
     return list.map((e) => LifeGoal.fromJson(e as Map<String, dynamic>)).toList();
@@ -463,7 +555,7 @@ class ApiClient {
     }
     final res = await http
         .post(
-          Uri.parse('$baseUrl/goals'),
+          Uri.parse('$_base/goals'),
           headers: _headers,
           body: jsonEncode({
             'title': title,
@@ -476,7 +568,7 @@ class ApiClient {
         )
         .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
-      throw Exception('Failed to create goal (${res.statusCode})');
+      _fail('Create goal', res);
     }
     return LifeGoal.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
@@ -484,10 +576,10 @@ class ApiClient {
   Future<LifeGoal> coachGoal(int goalId) async {
     if (isStandalone) return local.coachGoal(goalId);
     final res = await http
-        .post(Uri.parse('$baseUrl/goals/$goalId/coach'), headers: _headers)
+        .post(Uri.parse('$_base/goals/$goalId/coach'), headers: _headers)
         .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
-      throw Exception('Failed to get tip (${res.statusCode})');
+      _fail('Get tip', res);
     }
     return LifeGoal.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
@@ -497,7 +589,7 @@ class ApiClient {
     try {
       final res = await http
           .post(
-            Uri.parse('$baseUrl/goals/refresh-adaptive'),
+            Uri.parse('$_base/goals/refresh-adaptive'),
             headers: _headers,
             body: '{}',
           )
@@ -514,7 +606,7 @@ class ApiClient {
     if (isStandalone) return local.fetchReminders();
     try {
       final res = await http
-          .get(Uri.parse('$baseUrl/reminders'), headers: _headers)
+          .get(Uri.parse('$_base/reminders'), headers: _headers)
           .timeout(const Duration(seconds: 10));
       if (res.statusCode != 200) return const [];
       final list = jsonDecode(res.body) as List<dynamic>;
@@ -528,24 +620,26 @@ class ApiClient {
     if (isStandalone) return local.updateGoalProgress(goalId, progressPct);
     final res = await http
         .patch(
-          Uri.parse('$baseUrl/goals/$goalId'),
+          Uri.parse('$_base/goals/$goalId'),
           headers: _headers,
           body: jsonEncode({'progress_pct': progressPct}),
         )
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to update goal (${res.statusCode})');
+      _fail('Update goal', res);
     }
     return LifeGoal.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
 
   Future<void> deleteGoal(int goalId) async {
     if (isStandalone) return local.deleteGoal(goalId);
+    await local.notifications.cancel(goalId);
+    await local.notifications.cancel(goalId + 5000);
     final res = await http
-        .delete(Uri.parse('$baseUrl/goals/$goalId'), headers: _headers)
+        .delete(Uri.parse('$_base/goals/$goalId'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) {
-      throw Exception('Failed to delete goal (${res.statusCode})');
+      _fail('Delete goal', res);
     }
   }
 
@@ -554,7 +648,7 @@ class ApiClient {
     if (events.isEmpty) return 0;
     final res = await http
         .post(
-          Uri.parse('$baseUrl/sync/calendar'),
+          Uri.parse('$_base/sync/calendar'),
           headers: _headers,
           body: jsonEncode(events),
         )
@@ -568,7 +662,7 @@ class ApiClient {
     if (isStandalone) return local.syncGmail(accessToken);
     final res = await http
         .post(
-          Uri.parse('$baseUrl/sync/gmail'),
+          Uri.parse('$_base/sync/gmail'),
           headers: _headers,
           body: jsonEncode({'access_token': accessToken}),
         )
@@ -589,13 +683,13 @@ class ApiClient {
     try {
       final res = await http
           .post(
-            Uri.parse('$baseUrl/sync/email'),
+            Uri.parse('$_base/sync/email'),
             headers: _headers,
             body: jsonEncode({'limit': limit}),
           )
           .timeout(const Duration(seconds: 90));
       if (res.statusCode != 200) {
-        return {'ok': false, 'synced': 0, 'detail': 'HTTP ${res.statusCode}'};
+        return {'ok': false, 'synced': 0, 'detail': describeHttpError('Email sync', res.statusCode)};
       }
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       return {
@@ -618,13 +712,13 @@ class ApiClient {
     try {
       final res = await http
           .post(
-            Uri.parse('$baseUrl/sync/email/test'),
+            Uri.parse('$_base/sync/email/test'),
             headers: _headers,
             body: '{}',
           )
           .timeout(const Duration(seconds: 45));
       if (res.statusCode != 200) {
-        return {'ok': false, 'detail': 'HTTP ${res.statusCode}'};
+        return {'ok': false, 'detail': describeHttpError('Email test', res.statusCode)};
       }
       return jsonDecode(res.body) as Map<String, dynamic>;
     } catch (e) {
@@ -635,7 +729,7 @@ class ApiClient {
   Future<List<Map<String, String>>> fetchKokoroVoices() async {
     if (isStandalone) return LocalEngine.kokoroVoices;
     final res = await http
-        .get(Uri.parse('$baseUrl/voices/kokoro'), headers: _headers)
+        .get(Uri.parse('$_base/voices/kokoro'), headers: _headers)
         .timeout(const Duration(seconds: 12));
     if (res.statusCode != 200) return LocalEngine.kokoroVoices;
     final list = jsonDecode(res.body) as List<dynamic>;
@@ -661,7 +755,7 @@ class ApiClient {
     }
     final res = await http
         .post(
-          Uri.parse('$baseUrl/calls/free-turn'),
+          Uri.parse('$_base/calls/free-turn'),
           headers: _headers,
           body: jsonEncode({
             'call_sid': callSid,
@@ -671,9 +765,38 @@ class ApiClient {
         )
         .timeout(const Duration(seconds: 25));
     if (res.statusCode != 200) {
-      throw Exception('Free call failed (${res.statusCode})');
+      _fail('Free call', res);
     }
     return jsonDecode(res.body) as Map<String, dynamic>;
+  }
+
+  Future<void> deleteMessage(int messageId) async {
+    if (isStandalone) return local.deleteMessage(messageId);
+    final res = await http
+        .delete(Uri.parse('$_base/messages/$messageId'), headers: _headers)
+        .timeout(const Duration(seconds: 12));
+    if (res.statusCode != 200) _fail('Delete message', res);
+  }
+
+  /// status: 'unread' | 'done' | 'replied'
+  Future<void> setMessageStatus(int messageId, String status) async {
+    if (isStandalone) return local.setMessageStatus(messageId, status);
+    final res = await http
+        .patch(
+          Uri.parse('$_base/messages/$messageId'),
+          headers: _headers,
+          body: jsonEncode({'status': status}),
+        )
+        .timeout(const Duration(seconds: 12));
+    if (res.statusCode != 200) _fail('Update message', res);
+  }
+
+  Future<void> deleteAppointment(int appointmentId) async {
+    if (isStandalone) return local.deleteAppointment(appointmentId);
+    final res = await http
+        .delete(Uri.parse('$_base/appointments/$appointmentId'), headers: _headers)
+        .timeout(const Duration(seconds: 12));
+    if (res.statusCode != 200) _fail('Delete appointment', res);
   }
 
   Future<void> hangUpCall(String callSid) async {
@@ -681,7 +804,7 @@ class ApiClient {
     try {
       await http
           .post(
-            Uri.parse('$baseUrl/calls/$callSid/hangup'),
+            Uri.parse('$_base/calls/$callSid/hangup'),
             headers: _headers,
             body: '{}',
           )

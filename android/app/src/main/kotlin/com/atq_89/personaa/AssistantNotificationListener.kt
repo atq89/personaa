@@ -12,6 +12,7 @@ class AssistantNotificationListener : NotificationListenerService() {
     companion object {
         private const val PREFS_NAME = "pa_notification_queue"
         private const val KEY_QUEUE = "pending_messages"
+        private const val MAX_QUEUE = 300
 
         private val CHANNEL_MAP = mapOf(
             "com.whatsapp" to "whatsapp",
@@ -77,7 +78,32 @@ class AssistantNotificationListener : NotificationListenerService() {
         return fallbackTitle
     }
 
+    /** Latest message of a MessagingStyle notification (WhatsApp/Telegram/SMS),
+     *  so cumulative "3 new messages" updates are not re-ingested as new text. */
+    private fun latestMessagingLine(extras: Bundle): Pair<String, String>? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return null
+        val msgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES) ?: return null
+        val last = msgs.lastOrNull() as? Bundle ?: return null
+        val text = cleanBidi(last.getCharSequence("text")?.toString())
+        if (text.isEmpty()) return null
+        var sender = cleanBidi(last.getCharSequence("sender")?.toString())
+        if (sender.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            @Suppress("DEPRECATION")
+            val person = last.getParcelable<android.app.Person>("sender_person")
+            sender = cleanBidi(person?.name?.toString())
+        }
+        return Pair(sender, text)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
+        try {
+            handleNotification(sbn)
+        } catch (_: Exception) {
+            // Never let one malformed notification crash the listener service.
+        }
+    }
+
+    private fun handleNotification(sbn: StatusBarNotification) {
         val flags = sbn.notification.flags
         if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
@@ -93,7 +119,13 @@ class AssistantNotificationListener : NotificationListenerService() {
         val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
             ?.mapNotNull { cleanBidi(it?.toString()).takeIf { s -> s.isNotEmpty() } }
             ?.joinToString("\n") ?: ""
+        val latest = latestMessagingLine(extras)
+        val isGroup = Build.VERSION.SDK_INT >= Build.VERSION_CODES.P &&
+            extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION, false)
         val text = when {
+            latest != null && isGroup && latest.first.isNotEmpty() &&
+                !latest.first.equals(title, ignoreCase = true) -> "${latest.first}: ${latest.second}"
+            latest != null -> latest.second
             bigText.isNotEmpty() -> bigText
             textLines.isNotEmpty() -> textLines
             else -> baseText
@@ -108,7 +140,11 @@ class AssistantNotificationListener : NotificationListenerService() {
         val senderAddress = extractPhoneHint(extras, title)
         val contentId = "${sbn.packageName}:${title.lowercase().hashCode()}:${text.trim().hashCode()}"
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-        val arr = JSONArray(prefs.getString(KEY_QUEUE, "[]") ?: "[]")
+        val arr = try {
+            JSONArray(prefs.getString(KEY_QUEUE, "[]") ?: "[]")
+        } catch (_: Exception) {
+            JSONArray()
+        }
         for (i in 0 until arr.length()) {
             if (arr.optJSONObject(i)?.optString("external_id") == contentId) {
                 return
@@ -122,6 +158,14 @@ class AssistantNotificationListener : NotificationListenerService() {
             put("external_id", contentId)
         }
         arr.put(item)
-        prefs.edit().putString(KEY_QUEUE, arr.toString()).apply()
+        // Cap the queue if the app has not been opened for a long time.
+        val trimmed = if (arr.length() > MAX_QUEUE) {
+            val keep = JSONArray()
+            for (i in (arr.length() - MAX_QUEUE) until arr.length()) keep.put(arr.get(i))
+            keep
+        } else {
+            arr
+        }
+        prefs.edit().putString(KEY_QUEUE, trimmed.toString()).apply()
     }
 }

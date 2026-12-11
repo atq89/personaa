@@ -38,20 +38,16 @@ class NotificationService {
     await init();
     if (!_initialized) return;
     final parts = timeHhmm.split(':');
-    final hour = int.tryParse(parts.isNotEmpty ? parts[0] : '') ?? 9;
-    final minute = int.tryParse(parts.length > 1 ? parts[1] : '') ?? 0;
-    final now = tz.TZDateTime.now(tz.local);
-    var scheduled = tz.TZDateTime(
-      tz.local,
-      now.year,
-      now.month,
-      now.day,
-      hour,
-      minute,
-    );
-    if (scheduled.isBefore(now)) {
-      scheduled = scheduled.add(const Duration(days: 1));
+    final hour = (int.tryParse(parts.isNotEmpty ? parts[0].trim() : '') ?? 9).clamp(0, 23).toInt();
+    final minute = (int.tryParse(parts.length > 1 ? parts[1].trim() : '') ?? 0).clamp(0, 59).toInt();
+    // tz.local is UTC unless a location is set, so build the wall-clock time in
+    // the phone's own zone first and hand the plugin the equivalent UTC instant.
+    final nowLocal = DateTime.now();
+    var localTarget = DateTime(nowLocal.year, nowLocal.month, nowLocal.day, hour, minute);
+    if (!localTarget.isAfter(nowLocal)) {
+      localTarget = localTarget.add(const Duration(days: 1));
     }
+    final scheduled = tz.TZDateTime.from(localTarget, tz.UTC);
     try {
       await _plugin?.zonedSchedule(
         id,
@@ -79,6 +75,18 @@ class NotificationService {
     }
   }
 
+  Future<void> cancel(int id) async {
+    await init();
+    if (!_initialized) return;
+    try {
+      await _plugin?.cancel(id);
+    } on MissingPluginException {
+      // Ignore in tests.
+    } on PlatformException {
+      // Ignore if the notification no longer exists.
+    }
+  }
+
   Future<void> showInstant({
     required int id,
     required String title,
@@ -103,6 +111,8 @@ class NotificationService {
       );
     } on MissingPluginException {
       // Ignore in tests.
+    } on PlatformException {
+      // Ignore if notifications are blocked.
     }
   }
 }

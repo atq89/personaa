@@ -24,16 +24,31 @@ class AssistantCallScreeningService : CallScreeningService() {
 
     override fun onScreenCall(callDetails: Call.Details) {
         val number = callDetails.handle?.schemeSpecificPart?.trim() ?: ""
-        if (number.isNotEmpty()) {
-            val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
-            val arr = JSONArray(prefs.getString(KEY_QUEUE, "[]") ?: "[]")
-            val ts = System.currentTimeMillis()
-            val item = JSONObject().apply {
-                put("caller_number", number)
-                put("call_sid", "screened_${number.hashCode()}_$ts")
+        val incoming = callDetails.callDirection != Call.Details.DIRECTION_OUTGOING
+        if (number.isNotEmpty() && incoming) {
+            try {
+                val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
+                val arr = try {
+                    JSONArray(prefs.getString(KEY_QUEUE, "[]") ?: "[]")
+                } catch (_: Exception) {
+                    JSONArray()
+                }
+                val ts = System.currentTimeMillis()
+                val item = JSONObject().apply {
+                    put("caller_number", number)
+                    put("call_sid", "screened_${number.hashCode()}_$ts")
+                }
+                arr.put(item)
+                val keep = if (arr.length() > 200) {
+                    val k = JSONArray()
+                    for (i in (arr.length() - 200) until arr.length()) k.put(arr.get(i))
+                    k
+                } else {
+                    arr
+                }
+                prefs.edit().putString(KEY_QUEUE, keep.toString()).apply()
+            } catch (_: Exception) {
             }
-            arr.put(item)
-            prefs.edit().putString(KEY_QUEUE, arr.toString()).apply()
         }
 
         val response = CallResponse.Builder()

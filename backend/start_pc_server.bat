@@ -5,24 +5,25 @@ if "%OLLAMA_MODEL%"=="" set "OLLAMA_MODEL=qwen3:8b"
 
 REM 1. Ensure Python 3.11 is installed (required for Kokoro TTS wheels)
 set "PY311="
+REM Quotes are kept inside PY311 so paths with spaces (e.g. C:\Users\Ahmed Q) work.
 py -3.11 -c "import sys; assert sys.version_info[:2] == (3, 11)" >nul 2>&1
 if not errorlevel 1 (
-    set "PY311=py -3.11"
+    set PY311=py -3.11
 ) else if exist "%LocalAppData%\Programs\Python\Python311\python.exe" (
-    set "PY311=%LocalAppData%\Programs\Python\Python311\python.exe"
+    set PY311="%LocalAppData%\Programs\Python\Python311\python.exe"
 )
 
-if "%PY311%"=="" (
+if not defined PY311 (
     echo Python 3.11 not found. Installing Python 3.11 via winget...
-    winget install -e --id Python.Python.3.11
+    winget install -e --id Python.Python.3.11 --accept-package-agreements --accept-source-agreements
     if exist "%LocalAppData%\Programs\Python\Python311\python.exe" (
-        set "PY311=%LocalAppData%\Programs\Python\Python311\python.exe"
+        set PY311="%LocalAppData%\Programs\Python\Python311\python.exe"
     ) else (
-        py -3.11 -V >nul 2>&1 && set "PY311=py -3.11"
+        py -3.11 -V >nul 2>&1 && set PY311=py -3.11
     )
 )
 
-if "%PY311%"=="" (
+if not defined PY311 (
     echo Please install Python 3.11 from https://www.python.org/downloads/release/python-3119/ and re-run.
     pause
     exit /b 1
@@ -40,7 +41,7 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 set "VENV_PY=.venv\Scripts\python.exe"
-"%VENV_PY%" -c "import kokoro, soundfile, piper" >nul 2>&1
+"%VENV_PY%" -c "import kokoro, soundfile, piper, qrcode" >nul 2>&1
 if errorlevel 1 (
     echo Installing Kokoro ^(EN^) and Piper ^(AR^) local voice dependencies in Python 3.11...
     "%VENV_PY%" -m pip install --upgrade pip
@@ -64,7 +65,7 @@ if exist "%LocalAppData%\Programs\Ollama\ollama.exe" set "PATH=%LocalAppData%\Pr
 where ollama >nul 2>&1
 if errorlevel 1 (
     echo Ollama not found. Installing Ollama via winget...
-    winget install -e --id Ollama.Ollama
+    winget install -e --id Ollama.Ollama --accept-package-agreements --accept-source-agreements
     if exist "%LocalAppData%\Programs\Ollama\ollama.exe" set "PATH=%LocalAppData%\Programs\Ollama;%PATH%"
     where ollama >nul 2>&1
     if errorlevel 1 (
@@ -77,8 +78,8 @@ if errorlevel 1 (
 ollama list >nul 2>&1
 if errorlevel 1 (
     echo Starting Ollama service...
-    start "" ollama serve
-    timeout /t 4 >nul
+    start "" /min ollama serve
+    timeout /t 6 >nul
 )
 
 REM 4. Pull Qwen 8B (fallback to Qwen 2.5 7B if needed)
@@ -100,7 +101,7 @@ if exist "C:\Program Files (x86)\cloudflared\cloudflared.exe" set "CF_OK=1"
 if exist "C:\Program Files\cloudflared\cloudflared.exe" set "CF_OK=1"
 if "%CF_OK%"=="" (
     echo Installing cloudflared for remote HTTPS access...
-    winget install -e --id Cloudflare.cloudflared
+    winget install -e --id Cloudflare.cloudflared --accept-package-agreements --accept-source-agreements
 )
 
 echo Starting Personaa PC Server + Remote Tunnel in ONE window...

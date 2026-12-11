@@ -1,3 +1,29 @@
+/// Tolerant JSON readers: the PC server, older backups, and the local engine
+/// may send ints as bools/strings (or vice versa); never crash the UI on that.
+String _s(dynamic v, [String d = '']) => v == null ? d : v.toString();
+int _i(dynamic v, [int d = 0]) {
+  if (v is int) return v;
+  if (v is num) return v.round();
+  if (v is bool) return v ? 1 : 0;
+  return int.tryParse(v?.toString() ?? '') ?? d;
+}
+
+int _pct(dynamic v) {
+  final n = _i(v);
+  return n < 0 ? 0 : (n > 100 ? 100 : n);
+}
+
+int? _iOrNull(dynamic v) => v == null || v.toString().isEmpty ? null : _i(v);
+bool _b(dynamic v, [bool d = false]) {
+  if (v == null) return d;
+  if (v is bool) return v;
+  if (v is num) return v != 0;
+  final t = v.toString().trim().toLowerCase();
+  if (t == 'true' || t == '1' || t == 'yes') return true;
+  if (t == 'false' || t == '0' || t == 'no') return false;
+  return d;
+}
+
 class AssistantProfile {
   final String name;
   final String email;
@@ -52,30 +78,30 @@ class AssistantProfile {
   });
 
   factory AssistantProfile.fromJson(Map<String, dynamic> json) => AssistantProfile(
-        name: (json['name'] ?? 'User') as String,
-        email: (json['email'] ?? '') as String,
-        phone: (json['phone'] ?? '') as String,
-        sleepStart: (json['sleep_start'] ?? '23:00') as String,
-        sleepEnd: (json['sleep_end'] ?? '07:00') as String,
-        autoAnswerCalls: (json['auto_answer_calls'] ?? 1) == 1,
-        city: (json['city'] ?? 'Riyadh') as String,
-        country: (json['country'] ?? 'Saudi Arabia') as String,
-        twilioPhoneNumber: (json['twilio_phone_number'] ?? '') as String,
-        geminiApiKeySet: (json['gemini_api_key_set'] ?? false) as bool,
-        openaiApiKeySet: (json['openai_api_key_set'] ?? false) as bool,
-        twilioConfigured: (json['twilio_configured'] ?? false) as bool,
-        setupCompleted: (json['setup_completed'] ?? 0) == 1,
-        kokoroVoice: (json['kokoro_voice'] ?? 'af_heart') as String,
-        autoReplyEmails: (json['auto_reply_emails'] ?? 0) == 1,
-        autoReplyMessages: (json['auto_reply_messages'] ?? 0) == 1,
-        appLockEnabled: (json['app_lock_enabled'] ?? 1) == 1,
-        piiMaskingEnabled: (json['pii_masking_enabled'] ?? 1) == 1,
-        assistantStyle: (json['assistant_style'] ?? 'mate') as String,
-        confidentialTerms: (json['confidential_terms'] ?? '') as String,
-        emailConfigured: (json['email_configured'] ?? false) as bool,
-        emailUsername: (json['email_username'] ?? '') as String,
-        emailImapHost: (json['email_imap_host'] ?? '') as String,
-        emailSmtpHost: (json['email_smtp_host'] ?? '') as String,
+        name: _s(json['name'], 'User'),
+        email: _s(json['email'], ''),
+        phone: _s(json['phone'], ''),
+        sleepStart: _s(json['sleep_start'], '23:00'),
+        sleepEnd: _s(json['sleep_end'], '07:00'),
+        autoAnswerCalls: _b(json['auto_answer_calls'], true),
+        city: _s(json['city'], 'Riyadh'),
+        country: _s(json['country'], 'Saudi Arabia'),
+        twilioPhoneNumber: _s(json['twilio_phone_number'], ''),
+        geminiApiKeySet: _b(json['gemini_api_key_set'], false),
+        openaiApiKeySet: _b(json['openai_api_key_set'], false),
+        twilioConfigured: _b(json['twilio_configured'], false),
+        setupCompleted: _b(json['setup_completed'], false),
+        kokoroVoice: _s(json['kokoro_voice'], 'af_heart'),
+        autoReplyEmails: _b(json['auto_reply_emails'], false),
+        autoReplyMessages: _b(json['auto_reply_messages'], false),
+        appLockEnabled: _b(json['app_lock_enabled'], true),
+        piiMaskingEnabled: _b(json['pii_masking_enabled'], true),
+        assistantStyle: _s(json['assistant_style'], 'mate'),
+        confidentialTerms: _s(json['confidential_terms'], ''),
+        emailConfigured: _b(json['email_configured'], false),
+        emailUsername: _s(json['email_username'], ''),
+        emailImapHost: _s(json['email_imap_host'], ''),
+        emailSmtpHost: _s(json['email_smtp_host'], ''),
       );
 
   Map<String, dynamic> toJson() => {
@@ -129,8 +155,8 @@ class AssistantMessage {
                 : 'not_important');
 
   factory AssistantMessage.fromJson(Map<String, dynamic> json) {
-    final actionReq = (json['action_required'] ?? 0) == 1;
-    final intent = (json['intent_type'] ?? 'general') as String;
+    final actionReq = _b(json['action_required'], false);
+    final intent = _s(json['intent_type'], 'general');
     final rawPriority = (json['priority'] ?? '').toString().trim();
     final computedPriority = rawPriority.isNotEmpty
         ? rawPriority
@@ -138,20 +164,20 @@ class AssistantMessage {
             ? (intent == 'problem_reported' ? 'critical' : 'action_needed')
             : 'not_important');
     return AssistantMessage(
-      id: json['id'] as int,
-      channel: (json['channel'] ?? 'email') as String,
-      senderName: (json['sender_name'] ?? '') as String,
-      senderAddress: (json['sender_address'] ?? '') as String,
-      subject: (json['subject'] ?? '') as String,
-      body: (json['body'] ?? '') as String,
-      receivedAt: (json['received_at'] ?? '') as String,
-      analysis: (json['analysis'] ?? '') as String,
-      suggestedReply: (json['suggested_reply'] ?? '') as String,
+      id: _i(json['id']),
+      channel: _s(json['channel'], 'email'),
+      senderName: _s(json['sender_name'], ''),
+      senderAddress: _s(json['sender_address'], ''),
+      subject: _s(json['subject'], ''),
+      body: _s(json['body'], ''),
+      receivedAt: _s(json['received_at'], ''),
+      analysis: _s(json['analysis'], ''),
+      suggestedReply: _s(json['suggested_reply'], ''),
       actionRequired: actionReq,
-      status: (json['status'] ?? 'unread') as String,
+      status: _s(json['status'], 'unread'),
       intentType: intent,
-      needsSummary: (json['needs_summary'] ?? '') as String,
-      transcript: (json['transcript'] ?? '') as String,
+      needsSummary: _s(json['needs_summary'], ''),
+      transcript: _s(json['transcript'], ''),
       priority: computedPriority,
     );
   }
@@ -177,13 +203,13 @@ class CallLogEntry {
   });
 
   factory CallLogEntry.fromJson(Map<String, dynamic> json) => CallLogEntry(
-        id: json['id'] as int,
-        callSid: (json['call_sid'] ?? '') as String,
-        callerNumber: (json['caller_number'] ?? '') as String,
-        startedAt: (json['started_at'] ?? '') as String,
-        transcript: (json['transcript'] ?? '') as String,
-        appointmentId: json['appointment_id'] as int?,
-        status: (json['status'] ?? '') as String,
+        id: _i(json['id']),
+        callSid: _s(json['call_sid'], ''),
+        callerNumber: _s(json['caller_number'], ''),
+        startedAt: _s(json['started_at'], ''),
+        transcript: _s(json['transcript'], ''),
+        appointmentId: _iOrNull(json['appointment_id']),
+        status: _s(json['status'], ''),
       );
 }
 
@@ -205,12 +231,12 @@ class AppointmentEntry {
   });
 
   factory AppointmentEntry.fromJson(Map<String, dynamic> json) => AppointmentEntry(
-        id: json['id'] as int,
-        title: (json['title'] ?? '') as String,
-        withPerson: (json['with_person'] ?? '') as String,
-        startIso: (json['start_iso'] ?? '') as String,
-        endIso: (json['end_iso'] ?? '') as String,
-        source: (json['source'] ?? 'manual') as String,
+        id: _i(json['id']),
+        title: _s(json['title'], ''),
+        withPerson: _s(json['with_person'], ''),
+        startIso: _s(json['start_iso'], ''),
+        endIso: _s(json['end_iso'], ''),
+        source: _s(json['source'], 'manual'),
       );
 }
 
@@ -240,15 +266,15 @@ class LifeGoal {
   });
 
   factory LifeGoal.fromJson(Map<String, dynamic> json) => LifeGoal(
-        id: json['id'] as int,
-        title: (json['title'] ?? '') as String,
-        category: (json['category'] ?? 'personal') as String,
-        targetDate: (json['target_date'] ?? '') as String,
-        progressPct: (json['progress_pct'] ?? 0) as int,
-        reminderHhmm: (json['reminder_hhmm'] ?? '09:00') as String,
-        lastTip: (json['last_tip'] ?? '') as String,
-        status: (json['status'] ?? 'active') as String,
-        priority: (json['priority'] ?? 'serious') as String,
-        horizon: (json['horizon'] ?? 'lifetime') as String,
+        id: _i(json['id']),
+        title: _s(json['title'], ''),
+        category: _s(json['category'], 'personal'),
+        targetDate: _s(json['target_date'], ''),
+        progressPct: _pct(json['progress_pct']),
+        reminderHhmm: _s(json['reminder_hhmm'], '09:00'),
+        lastTip: _s(json['last_tip'], ''),
+        status: _s(json['status'], 'active'),
+        priority: _s(json['priority'], 'serious'),
+        horizon: _s(json['horizon'], 'lifetime'),
       );
 }

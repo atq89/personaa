@@ -4,6 +4,7 @@ import '../services/app_i18n.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
+import '../widgets/ui_kit.dart';
 
 class AgentScreen extends StatefulWidget {
   final ApiClient api;
@@ -17,10 +18,12 @@ class AgentScreen extends StatefulWidget {
 
 class _AgentScreenState extends State<AgentScreen> {
   final TextEditingController _controller = TextEditingController();
-  final List<Map<String, String>> _history = [];
+  final ScrollController _scroll = ScrollController();
+  // Kept at class level so the conversation survives switching tabs.
+  static final List<Map<String, String>> _history = [];
+  static GoalDraftSession? _goalSession;
   bool _sending = false;
   bool _voiceOn = true;
-  GoalDraftSession? _goalSession;
 
   @override
   void initState() {
@@ -34,7 +37,19 @@ class _AgentScreenState extends State<AgentScreen> {
   void dispose() {
     VoiceService.stop();
     _controller.dispose();
+    _scroll.dispose();
     super.dispose();
+  }
+
+  void _scrollToEnd() {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!_scroll.hasClients) return;
+      _scroll.animateTo(
+        _scroll.position.maxScrollExtent,
+        duration: const Duration(milliseconds: 250),
+        curve: Curves.easeOut,
+      );
+    });
   }
 
   static List<String> _quickPrompts() => AppI18n.isAr
@@ -73,7 +88,7 @@ class _AgentScreenState extends State<AgentScreen> {
   Future<void> _listenVoiceCommand() async {
     if (widget.device == null || _sending) return;
     final spoken = await widget.device!.listenVoiceCommand(
-      prompt: 'Ask Personaa or say a command...',
+      prompt: AppI18n.t('Ask Personaa or say a command…', 'اسأل بيرسونا أو قل أمراً…'),
     );
     if (spoken.isNotEmpty) {
       await _send(spoken);
@@ -88,13 +103,14 @@ class _AgentScreenState extends State<AgentScreen> {
       _history.add({'role': 'user', 'text': trimmed});
       _sending = true;
     });
+    _scrollToEnd();
     try {
       // 1. Active step-by-step goal conversation turn
       if (_goalSession != null) {
         final nextPrompt = _goalSession!.advance(trimmed);
         if (_goalSession!.cancelled) {
           _goalSession = null;
-          final msg = nextPrompt ?? 'Cancelled.';
+          final msg = nextPrompt ?? AppI18n.t('Cancelled.', 'تم الإلغاء.');
           if (!mounted) return;
           setState(() {
             _history.add({'role': 'assistant', 'text': msg});
@@ -114,10 +130,13 @@ class _AgentScreenState extends State<AgentScreen> {
             priority: draft.priority,
             horizon: draft.horizon,
           );
-          final doneMsg =
-              'Added your ${created.horizon} ${created.priority} goal "${created.title}" '
-              '(${created.category}, reminder at ${created.reminderHhmm}) to Personaa!\n\n'
-              'First tip: ${created.lastTip}';
+          final doneMsg = AppI18n.t(
+            'Added your ${created.horizon} ${created.priority} goal "${created.title}" '
+                '(${created.category}, reminder at ${created.reminderHhmm}).\n\n'
+                'First tip: ${created.lastTip}',
+            'تمت إضافة هدفك "${created.title}" مع تذكير الساعة ${created.reminderHhmm}.\n\n'
+                'أول نصيحة: ${created.lastTip}',
+          );
           if (!mounted) return;
           setState(() {
             _history.add({'role': 'assistant', 'text': doneMsg});
@@ -179,94 +198,133 @@ class _AgentScreenState extends State<AgentScreen> {
     } catch (e) {
       if (!mounted) return;
       setState(() {
-        _history.add({'role': 'assistant', 'text': 'Error: $e'});
+        _history.add({
+          'role': 'assistant',
+          'text': AppI18n.t('Sorry, something went wrong: ${Ui.err(e)}', 'عذراً، حدث خطأ: ${Ui.err(e)}'),
+        });
         _sending = false;
       });
+    } finally {
+      _scrollToEnd();
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final cs = Theme.of(context).colorScheme;
+    final chips = _goalSession != null ? _goalSession!.quickOptions : _quickPrompts();
     return Column(
       children: [
-        SizedBox(
-          height: 48,
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            itemCount: _goalSession != null
-                ? _goalSession!.quickOptions.length
-                : _quickPrompts().length,
-            separatorBuilder: (_, _) => const SizedBox(width: 8),
-            itemBuilder: (ctx, i) {
-              final label = _goalSession != null
-                  ? _goalSession!.quickOptions[i]
-                  : _quickPrompts()[i];
-              return ActionChip(
-                label: Text(label),
-                onPressed: () => _send(label),
-              );
-            },
-          ),
-        ),
-        const Divider(height: 1),
         Expanded(
-          child: ListView.builder(
-            padding: const EdgeInsets.all(12),
-            itemCount: _history.length,
-            itemBuilder: (ctx, i) {
-              final item = _history[i];
-              final isUser = item['role'] == 'user';
-              return Align(
-                alignment: isUser ? Alignment.centerRight : Alignment.centerLeft,
-                child: Container(
-                  margin: const EdgeInsets.symmetric(vertical: 4),
-                  padding: const EdgeInsets.all(12),
-                  constraints: const BoxConstraints(maxWidth: 320),
-                  decoration: BoxDecoration(
-                    color: isUser
-                        ? Theme.of(context).colorScheme.primaryContainer
-                        : Theme.of(context).colorScheme.surfaceContainerHighest,
-                    borderRadius: BorderRadius.circular(12),
-                  ),
-                  child: Text(item['text'] ?? ''),
+          child: _history.isEmpty
+              ? ListView(
+                  padding: const EdgeInsets.all(16),
+                  children: [
+                    EmptyState(
+                      icon: Icons.auto_awesome,
+                      title: AppI18n.t('How can I help?', 'كيف أقدر أساعدك؟'),
+                      message: AppI18n.t(
+                        'Ask about your messages, calls, calendar, goals, weather or prayer times — or tap a suggestion.',
+                        'اسأل عن رسائلك ومكالماتك وتقويمك وأهدافك والطقس وأوقات الصلاة — أو اختر اقتراحاً.',
+                      ),
+                    ),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        for (final label in chips)
+                          ActionChip(label: Text(label), onPressed: () => _send(label)),
+                      ],
+                    ),
+                  ],
+                )
+              : ListView.builder(
+                  controller: _scroll,
+                  padding: const EdgeInsets.fromLTRB(12, 12, 12, 4),
+                  itemCount: _history.length,
+                  itemBuilder: (ctx, i) {
+                    final item = _history[i];
+                    final isUser = item['role'] == 'user';
+                    return Align(
+                      alignment: isUser ? AlignmentDirectional.centerEnd : AlignmentDirectional.centerStart,
+                      child: Container(
+                        margin: const EdgeInsets.symmetric(vertical: 4),
+                        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                        constraints: BoxConstraints(maxWidth: MediaQuery.of(context).size.width * 0.82),
+                        decoration: BoxDecoration(
+                          color: isUser ? cs.primary : cs.surfaceContainerHighest,
+                          borderRadius: BorderRadiusDirectional.only(
+                            topStart: const Radius.circular(18),
+                            topEnd: const Radius.circular(18),
+                            bottomStart: Radius.circular(isUser ? 18 : 4),
+                            bottomEnd: Radius.circular(isUser ? 4 : 18),
+                          ),
+                        ),
+                        child: SelectableText(
+                          item['text'] ?? '',
+                          style: TextStyle(color: isUser ? cs.onPrimary : cs.onSurface),
+                        ),
+                      ),
+                    );
+                  },
                 ),
-              );
-            },
-          ),
         ),
-        if (_sending) const LinearProgressIndicator(),
+        if (_history.isNotEmpty)
+          SizedBox(
+            height: 44,
+            child: ListView.separated(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+              itemCount: chips.length,
+              separatorBuilder: (_, _) => const SizedBox(width: 8),
+              itemBuilder: (ctx, i) => ActionChip(
+                label: Text(chips[i]),
+                onPressed: _sending ? null : () => _send(chips[i]),
+              ),
+            ),
+          ),
+        if (_sending) const LinearProgressIndicator(minHeight: 2),
         Padding(
-          padding: const EdgeInsets.all(8),
+          padding: const EdgeInsets.fromLTRB(8, 6, 8, 8),
           child: Row(
             children: [
-              Expanded(
-                child: TextField(
-                  controller: _controller,
-                  decoration: InputDecoration(
-                    hintText: AppI18n.t('Ask your assistant...', 'اسأل مساعدك الشخصي...'),
-                    border: const OutlineInputBorder(),
-                  ),
-                  onSubmitted: _send,
-                ),
-              ),
-              const SizedBox(width: 8),
               IconButton(
-                tooltip: 'Speak voice command',
-                onPressed: _sending ? null : _listenVoiceCommand,
-                icon: const Icon(Icons.mic),
-              ),
-              IconButton(
-                tooltip: _voiceOn ? 'Mute voice' : 'Unmute voice',
+                tooltip: _voiceOn ? AppI18n.t('Mute voice', 'كتم الصوت') : AppI18n.t('Unmute voice', 'تشغيل الصوت'),
                 onPressed: () async {
                   final next = !_voiceOn;
                   await VoiceService.setEnabled(next);
                   if (mounted) setState(() => _voiceOn = next);
                 },
-                icon: Icon(_voiceOn ? Icons.volume_up : Icons.volume_off),
+                icon: Icon(_voiceOn ? Icons.volume_up_outlined : Icons.volume_off_outlined),
               ),
+              Expanded(
+                child: TextField(
+                  controller: _controller,
+                  minLines: 1,
+                  maxLines: 4,
+                  textInputAction: TextInputAction.send,
+                  decoration: InputDecoration(
+                    hintText: AppI18n.t('Ask your assistant…', 'اسأل مساعدك الشخصي…'),
+                    border: OutlineInputBorder(borderRadius: BorderRadius.circular(24)),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(24),
+                      borderSide: BorderSide(color: cs.outlineVariant),
+                    ),
+                  ),
+                  onSubmitted: _send,
+                ),
+              ),
+              const SizedBox(width: 6),
+              IconButton.filledTonal(
+                tooltip: AppI18n.t('Speak', 'تحدث'),
+                onPressed: _sending ? null : _listenVoiceCommand,
+                icon: const Icon(Icons.mic),
+              ),
+              const SizedBox(width: 4),
               IconButton.filled(
-                onPressed: () => _send(_controller.text),
+                tooltip: AppI18n.t('Send', 'إرسال'),
+                onPressed: _sending ? null : () => _send(_controller.text),
                 icon: const Icon(Icons.send),
               ),
             ],

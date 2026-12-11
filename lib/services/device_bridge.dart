@@ -8,9 +8,60 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest.dart' as tz_data;
 import 'package:timezone/timezone.dart' as tz;
 import 'package:url_launcher/url_launcher.dart';
+import 'app_i18n.dart';
 
 class DeviceBridge {
   final DeviceCalendarPlugin _calendarPlugin = DeviceCalendarPlugin();
+  static const MethodChannel _nativeChannel =
+      MethodChannel('personal_assistant/notifications');
+  static const String _prefPushedEventIds = 'pa_pushed_device_event_ids';
+
+  /// True when the last launchEmailOrSms failed only because no phone number
+  /// could be found (lets callers prompt for one, independent of UI language).
+  bool lastMissingNumber = false;
+
+  List<Contact>? _contactsCache;
+  DateTime? _contactsLoadedAt;
+
+  /// Android 10+: whether Personaa holds the Call Screening role (needed for
+  /// the caller capture in AssistantCallScreeningService to run at all).
+  Future<bool> isCallScreeningEnabled() async {
+    try {
+      return await _nativeChannel.invokeMethod<bool>('isCallScreeningRoleHeld') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  Future<bool> requestCallScreeningRole() async {
+    try {
+      return await _nativeChannel.invokeMethod<bool>('requestCallScreeningRole') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Opens the phone's QR scanner (Google Play services). Returns the scanned
+  /// text, '' when cancelled; throws with a readable message on failure.
+  Future<String> scanQrCode() async {
+    try {
+      return (await _nativeChannel.invokeMethod<String>('scanQrCode') ?? '').trim();
+    } on PlatformException catch (e) {
+      throw Exception(AppI18n.t(
+        'QR scanner not available (${e.message ?? e.code}). If it was just installed, try again in a minute.',
+        'ماسح QR غير متاح (${e.message ?? e.code}). إذا تم تثبيته للتو فحاول بعد دقيقة.',
+      ));
+    } on MissingPluginException {
+      throw Exception(AppI18n.t('QR scanning works on Android only.', 'مسح QR يعمل على أندرويد فقط.'));
+    }
+  }
+
+  /// Device-calendar event IDs that Personaa itself created (so the next pull
+  /// does not import them back as duplicates).
+  Future<Set<String>> pushedDeviceEventIds() async {
+    final prefs = await SharedPreferences.getInstance();
+    return (prefs.getStringList(_prefPushedEventIds) ?? const <String>[]).toSet();
+  }
 
   Future<Map<String, bool>> getPermissionStatuses() async {
     try {
@@ -106,11 +157,68 @@ class DeviceBridge {
     return res.values.every((v) => v);
   }
 
-  Future<List<Contact>> loadContacts() async {
+  Future<List<Contact>> loadContacts({bool forceRefresh = false}) async {
+    final fresh = _contactsLoadedAt != null &&
+        DateTime.now().difference(_contactsLoadedAt!) < const Duration(minutes: 5);
+    if (!forceRefresh && fresh && _contactsCache != null) return _contactsCache!;
     if (!await FlutterContacts.requestPermission(readonly: true)) {
       return [];
     }
-    return FlutterContacts.getContacts(withProperties: true);
+    _contactsCache = await FlutterContacts.getContacts(withProperties: true);
+    _contactsLoadedAt = DateTime.now();
+    return _contactsCache!;
+  }
+
+  /// Contact display name for a phone number (last 9 digits match), or null.
+  Future<String?> contactNameForNumber(String raw) async {
+    final digits = raw.replaceAll(RegExp(r'\D'), '');
+    if (digits.length < 7) return null;
+    final tail = digits.length > 9 ? digits.substring(digits.length - 9) : digits;
+    try {
+      for (final c in await loadContacts()) {
+        for (final p in c.phones) {
+          final d = p.number.replaceAll(RegExp(r'\D'), '');
+          if (d.length >= 7 && d.endsWith(tail)) return c.displayName;
+        }
+      }
+    } catch (_) {}
+    return null;
+  }
+
+  /// Picks the contact for a sender name safely: exact name first, then all
+  /// name words matching; a loose "contains" match is accepted only when it is
+  /// unique, so "Ali" never silently resolves to "Khalid Ali" or "Alia".
+  Contact? _matchContact(List<Contact> contacts, Iterable<String> rawQueries,
+      bool Function(Contact) usable) {
+    final queries = rawQueries
+        .map((q) => q.replaceFirst(RegExp(r'^~'), '').replaceAll(RegExp(r'<[^>]*>'), '').trim().toLowerCase())
+        .where((q) => q.length >= 2 && !RegExp(r'^\+?[\d\s\-()]+$').hasMatch(q))
+        .toSet();
+    if (queries.isEmpty) return null;
+    final pool = contacts.where(usable).toList();
+    for (final q in queries) {
+      for (final c in pool) {
+        if (c.displayName.trim().toLowerCase() == q) return c;
+      }
+    }
+    for (final q in queries) {
+      final words = q.split(RegExp(r'\s+')).where((w) => w.length >= 2).toList();
+      if (words.length < 2) continue;
+      final hits = pool.where((c) {
+        final name = c.displayName.toLowerCase();
+        return words.every((w) => RegExp('(^|\\s)${RegExp.escape(w)}(\\s|\$)').hasMatch(name));
+      }).toList();
+      if (hits.length == 1) return hits.first;
+    }
+    for (final q in queries) {
+      if (q.length < 3) continue;
+      final hits = pool.where((c) {
+        final name = c.displayName.trim().toLowerCase();
+        return name.isNotEmpty && (name.contains(q) || (name.length >= 3 && q.contains(name)));
+      }).toList();
+      if (hits.length == 1) return hits.first;
+    }
+    return null;
   }
 
   Future<List<Event>> loadTodayCalendarEvents() async {
@@ -163,16 +271,23 @@ class DeviceBridge {
         end: tz.TZDateTime.from(end, tz.local),
       );
       final res = await _calendarPlugin.createOrUpdateEvent(ev);
-      return res?.isSuccess == true;
+      final ok = res?.isSuccess == true;
+      final newId = res?.data;
+      if (ok && newId != null && newId.isNotEmpty) {
+        final prefs = await SharedPreferences.getInstance();
+        final ids = (prefs.getStringList(_prefPushedEventIds) ?? <String>[]).toList()..add(newId);
+        if (ids.length > 500) ids.removeRange(0, ids.length - 500);
+        await prefs.setStringList(_prefPushedEventIds, ids);
+      }
+      return ok;
     } catch (_) {
       return false;
     }
   }
 
   Future<bool> openInstalledApp(String appName) async {
-    const ch = MethodChannel('personal_assistant/notifications');
     try {
-      return await ch.invokeMethod<bool>('openApp', {'name': appName}) ?? false;
+      return await _nativeChannel.invokeMethod<bool>('openApp', {'name': appName}) ?? false;
     } catch (_) {
       return false;
     }
@@ -270,24 +385,14 @@ class DeviceBridge {
 
     try {
       final contacts = await loadContacts();
-      final queries = <String>{
-        senderName.replaceFirst(RegExp(r'^~'), '').trim().toLowerCase(),
-        address.replaceFirst(RegExp(r'^~'), '').trim().toLowerCase(),
-      }..removeWhere((q) => q.isEmpty || RegExp(r'^\+?\d+$').hasMatch(q));
-      for (final c in contacts) {
-        final name = c.displayName.trim().toLowerCase();
-        if (name.isEmpty) continue;
-        final matched = queries.any(
-          (q) => name == q || name.contains(q) || q.contains(name),
-        );
-        if (matched && c.phones.isNotEmpty) {
-          for (final p in c.phones) {
-            final normalized = _normalizeDigits(
-              p.number,
-              defaultCountryCode: defaultCountryCode,
-            );
-            if (normalized.isNotEmpty) return normalized;
-          }
+      final c = _matchContact(contacts, [senderName, address], (c) => c.phones.isNotEmpty);
+      if (c != null) {
+        for (final p in c.phones) {
+          final normalized = _normalizeDigits(
+            p.number,
+            defaultCountryCode: defaultCountryCode,
+          );
+          if (normalized.isNotEmpty) return normalized;
         }
       }
     } catch (_) {}
@@ -302,15 +407,8 @@ class DeviceBridge {
     if (emailMatch != null) return emailMatch.group(0);
     try {
       final contacts = await loadContacts();
-      final q = senderName.trim().toLowerCase();
-      for (final c in contacts) {
-        final name = c.displayName.trim().toLowerCase();
-        if (q.isNotEmpty &&
-            (name == q || name.contains(q) || q.contains(name)) &&
-            c.emails.isNotEmpty) {
-          return c.emails.first.address;
-        }
-      }
+      final c = _matchContact(contacts, [senderName, address], (c) => c.emails.isNotEmpty);
+      if (c != null) return c.emails.first.address;
     } catch (_) {}
     return null;
   }
@@ -323,19 +421,22 @@ class DeviceBridge {
     String senderName = '',
     String defaultCountryCode = '966',
   }) async {
+    lastMissingNumber = false;
     final ch = channel.toLowerCase();
+    final who = senderName.isEmpty ? address : senderName;
+    // Build query strings by hand: Uri(queryParameters:) encodes spaces as "+",
+    // which mail and SMS apps show literally ("Hello+Ahmed").
+    String q(Map<String, String> params) => params.entries
+        .map((e) => '${e.key}=${Uri.encodeComponent(e.value)}')
+        .join('&');
     if (ch == 'email') {
       final email = await _resolveEmail(address, senderName) ?? '';
       if (email.isEmpty) {
-        return 'No email address found for ${senderName.isEmpty ? address : senderName}.';
+        return AppI18n.t('No email address found for $who.', 'لم يتم العثور على بريد إلكتروني لـ $who.');
       }
-      final uri = Uri(
-        scheme: 'mailto',
-        path: email,
-        queryParameters: {'subject': subject, 'body': body},
-      );
+      final uri = Uri.parse('mailto:$email?${q({'subject': subject, 'body': body})}');
       if (await launchUrl(uri, mode: LaunchMode.externalApplication)) return null;
-      return 'Could not open email app.';
+      return AppI18n.t('Could not open the email app.', 'تعذر فتح تطبيق البريد.');
     }
 
     final digits = await _resolvePhoneDigits(
@@ -344,7 +445,11 @@ class DeviceBridge {
       defaultCountryCode: defaultCountryCode,
     );
     if (digits == null || digits.isEmpty) {
-      return 'No phone number found in Contacts for "${senderName.isEmpty ? address : senderName}". Save their phone number in Contacts to send via $channel.';
+      lastMissingNumber = true;
+      return AppI18n.t(
+        'No phone number found for "$who". Save it in Contacts or enter it now.',
+        'لا يوجد رقم هاتف لـ "$who". احفظه في جهات الاتصال أو أدخله الآن.',
+      );
     }
 
     if (ch == 'whatsapp') {
@@ -361,13 +466,12 @@ class DeviceBridge {
       if (await launchUrl(nativeWa, mode: LaunchMode.externalApplication)) {
         return null;
       }
-      return 'Could not open WhatsApp for $digits.';
+      return AppI18n.t('Could not open WhatsApp for $digits.', 'تعذر فتح واتساب للرقم $digits.');
     }
 
     try {
       if (await Permission.sms.isGranted) {
-        const ch = MethodChannel('personal_assistant/notifications');
-        final sent = await ch.invokeMethod<bool>('sendSms', {
+        final sent = await _nativeChannel.invokeMethod<bool>('sendSms', {
           'phone': '+$digits',
           'body': body,
         });
@@ -375,12 +479,8 @@ class DeviceBridge {
       }
     } catch (_) {}
 
-    final smsUri = Uri(
-      scheme: 'sms',
-      path: digits,
-      queryParameters: {'body': body},
-    );
+    final smsUri = Uri.parse('sms:+$digits?${q({'body': body})}');
     if (await launchUrl(smsUri, mode: LaunchMode.externalApplication)) return null;
-    return 'Could not open messaging app.';
+    return AppI18n.t('Could not open the messaging app.', 'تعذر فتح تطبيق الرسائل.');
   }
 }
