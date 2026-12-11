@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../services/api_client.dart';
 import '../services/device_bridge.dart';
+import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 
 class AgentScreen extends StatefulWidget {
@@ -45,38 +46,13 @@ class _AgentScreenState extends State<AgentScreen> {
     'What are today\'s prayer times?',
   ];
 
-  Future<String?> _tryLocalDeviceCommand(String trimmed) async {
-    final openMatch = RegExp(
-      r'^(?:open|launch|start|افتح)\s+(.+)$',
-      caseSensitive: false,
-    ).firstMatch(trimmed);
-    if (openMatch != null && widget.device != null) {
-      final target = openMatch.group(1)!.trim();
-      final ok = await widget.device!.openInstalledApp(target);
-      return ok
-          ? 'Opening $target...'
-          : 'Could not find an installed app matching "$target".';
-    }
-
-    final sendMatch = RegExp(
-      r'^(?:send|write|message|أرسل|راسل)\s+(?:a\s+)?(whatsapp|email|sms|text)\s+(?:to|إلى)\s+(.+?)\s+(?:saying|with|that|:|\-)\s*(.+)$',
-      caseSensitive: false,
-    ).firstMatch(trimmed);
-    if (sendMatch != null && widget.device != null) {
-      final rawChan = sendMatch.group(1)!.toLowerCase();
-      final channel = rawChan == 'text' ? 'sms' : rawChan;
-      final recipient = sendMatch.group(2)!.trim();
-      final msgBody = sendMatch.group(3)!.trim();
-      final err = await widget.device!.launchEmailOrSms(
-        channel: channel,
-        address: recipient,
-        senderName: recipient,
-        subject: 'Message',
-        body: msgBody,
-      );
-      return err ?? 'Opened $channel to send your message to $recipient.';
-    }
-    return null;
+  Future<String?> _tryLocalDeviceCommand(String trimmed) {
+    return VoiceAssistant.tryHandleCommand(
+      context,
+      command: trimmed,
+      api: widget.api,
+      device: widget.device,
+    );
   }
 
   Future<void> _listenVoiceCommand() async {

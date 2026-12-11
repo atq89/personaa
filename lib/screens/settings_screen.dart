@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
 import '../services/device_bridge.dart';
+import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 import 'setup_wizard_screen.dart';
 
@@ -30,6 +31,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _backendCtrl = TextEditingController();
   final _tokenCtrl = TextEditingController();
   final _confidentialCtrl = TextEditingController();
+  final _voicePhraseCtrl = TextEditingController();
   final _geminiCtrl = TextEditingController();
   final _openAiCtrl = TextEditingController();
   final _haUrlCtrl = TextEditingController();
@@ -67,6 +69,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _haUrlCtrl.text = prefs.getString('home_assistant_url') ?? '';
       final voiceOn = await VoiceService.isEnabled();
       final openAiVoice = await VoiceService.getOpenAiVoice();
+      final voicePhrase = await VoiceAssistant.getPassphrase();
       bool notifOk = false;
       try {
         const ch = MethodChannel('personal_assistant/notifications');
@@ -91,6 +94,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _piiMaskingEnabled = p.piiMaskingEnabled;
         _confidentialCtrl.text = p.confidentialTerms;
         _voiceEnabled = voiceOn;
+        _voicePhraseCtrl.text = voicePhrase;
         _notifAccessEnabled = notifOk;
         _openAiVoice = openAiVoice;
         _assistantStyle = p.assistantStyle;
@@ -153,6 +157,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await prefs.setString('kokoro_voice', _kokoroVoice);
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
+      await VoiceAssistant.setPassphrase(_voicePhraseCtrl.text);
       await widget.api.updateProfile(payload);
       _geminiCtrl.clear();
       _openAiCtrl.clear();
@@ -323,6 +328,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
         TextField(controller: _nameCtrl, decoration: const InputDecoration(labelText: 'Your Name')),
         TextField(controller: _emailCtrl, decoration: const InputDecoration(labelText: 'Email Address')),
         TextField(controller: _phoneCtrl, decoration: const InputDecoration(labelText: 'Phone Number')),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _voicePhraseCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Voice Security Passphrase (optional)',
+            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+          ),
+        ),
         const SizedBox(height: 12),
         Row(
           children: [
@@ -418,9 +432,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ],
         ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _voicePhraseCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Voice Security Passphrase (optional)',
+            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+          ),
+        ),
         const SizedBox(height: 12),
         TextField(controller: _cityCtrl, decoration: const InputDecoration(labelText: 'City (Weather & Prayer)')),
         TextField(controller: _countryCtrl, decoration: const InputDecoration(labelText: 'Country')),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _voicePhraseCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Voice Security Passphrase (optional)',
+            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+          ),
+        ),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(
           initialValue: _assistantStyle,
@@ -435,6 +467,15 @@ class _SettingsScreenState extends State<SettingsScreen> {
             DropdownMenuItem(value: 'calm', child: Text('Calm Mentor (Mindful)')),
           ],
           onChanged: (v) => setState(() => _assistantStyle = v ?? 'mate'),
+        ),
+        const SizedBox(height: 8),
+        TextField(
+          controller: _voicePhraseCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Voice Security Passphrase (optional)',
+            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+          ),
         ),
         const SizedBox(height: 12),
         TextField(
@@ -468,7 +509,16 @@ class _SettingsScreenState extends State<SettingsScreen> {
           label: const Text('Test PC Server Connection'),
         ),
         if (_kokoroVoices.isNotEmpty) ...[
-          const SizedBox(height: 12),
+          const SizedBox(height: 8),
+        TextField(
+          controller: _voicePhraseCtrl,
+          obscureText: true,
+          decoration: const InputDecoration(
+            labelText: 'Voice Security Passphrase (optional)',
+            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+          ),
+        ),
+        const SizedBox(height: 12),
           DropdownButtonFormField<String>(
             initialValue: _kokoroVoices.any((v) => v['id'] == _kokoroVoice)
                 ? _kokoroVoice

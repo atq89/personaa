@@ -1029,11 +1029,16 @@ class LocalEngine {
     final style = (profile['assistant_style'] ?? 'mate').toString();
     final mem = await getLifestyleMemory();
     final prefHours = (mem['preferred_hours'] as List).join(', ');
+    final isExercise = _hasKeyword('$title $category', [
+      'exercise', 'workout', 'pushup', 'pushups', 'walk', 'run', 'gym', 'fitness', 'sport',
+      'رياضة', 'تمرين', 'مشي', 'جري', 'نادي',
+    ]);
     final ai = await _generateAi(
       '${_styleInstruction(style)} '
-      'Give ONE short, practical tip (1-2 sentences) to advance "$title" '
-      '(category: $category, level: $priority, progress: $pct%, '
-      'learned active hours: ${prefHours.isEmpty ? 'unknown' : prefHours}).',
+      'Give ONE short, practical spoken reminder/hint (1-2 sentences) to advance "$title" '
+      '(category: $category, criticality: $priority, progress: $pct%, '
+      'learned active hours: ${prefHours.isEmpty ? 'unknown' : prefHours}). '
+      '${isExercise ? 'Since this is exercise/fitness, suggest a specific mini-workout like "do 10 pushups and a 10-minute walk right now".' : 'Give concrete, tailored advice suited to their active/free time.'}',
     );
     if (ai != null && ai.isNotEmpty) return ai;
     final prefix = style == 'coach'
@@ -1043,8 +1048,11 @@ class LocalEngine {
             : style == 'executive'
                 ? 'Priority action for'
                 : 'Hey mate, quick win for';
+    if (isExercise) {
+      return "It's time to exercise for \"$title\": do 10 pushups, 15 squats, or a 10-minute brisk walk right now!";
+    }
     if (priority == 'critical') {
-      return '$prefix [$priority.toUpperCase()] "$title" ($pct%): protect a 30-min block today before non-urgent tasks.';
+      return '$prefix [${priority.toUpperCase()}] "$title" ($pct%): protect a 30-min block today before non-urgent tasks.';
     }
     if (pct < 25) {
       return '$prefix "$title": dedicate 15 focused minutes today${prefHours.isNotEmpty ? ' around $prefHours' : ''}.';
@@ -1107,15 +1115,72 @@ class LocalEngine {
     throw Exception('Goal not found');
   }
 
-  /// Refreshes at most one active goal's smart AI tip every 24 hours.
+  Future<List<Map<String, dynamic>>> fetchReminders() async {
+    return _readList(_kReminders);
+  }
+
+  int _goalIntervalHours(String priority) {
+    switch (priority) {
+      case 'critical':
+        return 4;
+      case 'serious':
+        return 12;
+      case 'good_to_do':
+        return 24;
+      case 'fun':
+      default:
+        return 48;
+    }
+  }
+
+  Future<bool> _isSuitableFreeWindow(DateTime now, String priority) async {
+    final profile = await _readProfileMap();
+    final sleepStart = (profile['sleep_start'] ?? '23:00').toString();
+    final sleepEnd = (profile['sleep_end'] ?? '07:00').toString();
+    if (isInSleepHours(now, sleepStart, sleepEnd)) return false;
+
+    final appts = await _readList(_kAppointments);
+    final inMeeting = appts.any((a) {
+      final s = DateTime.tryParse((a['start_iso'] ?? '').toString());
+      final e = DateTime.tryParse((a['end_iso'] ?? '').toString());
+      return s != null && e != null && !now.isBefore(s) && now.isBefore(e);
+    });
+    if (inMeeting && priority != 'critical') return false;
+
+    if (priority != 'critical') {
+      final mem = await getLifestyleMemory();
+      final prefHours = List<String>.from(mem['preferred_hours'] as List);
+      if (prefHours.isNotEmpty) {
+        final nearPreferred = prefHours.any((hhmm) {
+          final h = int.tryParse(hhmm.split(':').first) ?? -1;
+          return h >= 0 && (now.hour - h).abs() <= 1;
+        });
+        if (!nearPreferred) return false;
+      }
+    }
+    return true;
+  }
+
+  /// Refreshes at most one active goal's smart AI tip adapted to criticality
+  /// (critical=4h, serious=12h, good_to_do=24h, fun=48h), free time, and
+  /// learned active hours.
   Future<LifeGoal?> maybeRefreshPeriodicGoalTips() async {
     final list = await _readList(_kGoals);
+    list.sort((a, b) => _priorityRank((a['priority'] ?? 'serious').toString())
+        .compareTo(_priorityRank((b['priority'] ?? 'serious').toString())));
     final now = DateTime.now();
     for (final g in list) {
       if (g['status'] == 'completed') continue;
+      final priority = (g['priority'] ?? 'serious').toString();
+      final intervalHours = _goalIntervalHours(priority);
       final lastRaw = (g['last_tip_at'] ?? '').toString();
       final lastDt = DateTime.tryParse(lastRaw);
-      if (lastDt == null || now.difference(lastDt).inHours >= 24) {
+      final elapsedHours =
+          lastDt == null ? 999 : now.difference(lastDt).inHours;
+      if (elapsedHours >= intervalHours) {
+        final suitable = elapsedHours >= intervalHours * 2 ||
+            await _isSuitableFreeWindow(now, priority);
+        if (!suitable) continue;
         final updated = await coachGoal(g['id'] as int);
         await notifications.showInstant(
           id: updated.id + 5000,

@@ -255,9 +255,16 @@ class _InboxScreenState extends State<InboxScreen> {
                             padding: EdgeInsets.all(24),
                             child: Center(
                               child: Text(
-                                'No emails or messages yet.\nPull to refresh or tap "Voice Note" to transcribe a WhatsApp/Telegram audio.',
+                                'No emails or messages yet.\nPull to refresh or tap below to transcribe a WhatsApp/Telegram voice note.',
                                 textAlign: TextAlign.center,
                               ),
+                            ),
+                          ),
+                          Center(
+                            child: OutlinedButton.icon(
+                              onPressed: _pickAndTranscribeVoiceNote,
+                              icon: const Icon(Icons.mic),
+                              label: const Text('Transcribe Voice Note'),
                             ),
                           ),
                         ],
@@ -272,6 +279,14 @@ class _InboxScreenState extends State<InboxScreen> {
                             padding: const EdgeInsets.symmetric(
                                 horizontal: 12, vertical: 6),
                             children: [
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ActionChip(
+                                  avatar: const Icon(Icons.mic, size: 16),
+                                  label: const Text('Voice Note'),
+                                  onPressed: _pickAndTranscribeVoiceNote,
+                                ),
+                              ),
                               for (final opt in const [
                                 ('all', 'All'),
                                 ('critical', 'Critical'),
@@ -470,11 +485,6 @@ class _InboxScreenState extends State<InboxScreen> {
                         ),
                       ],
                     ),
-      floatingActionButton: FloatingActionButton.extended(
-        onPressed: _pickAndTranscribeVoiceNote,
-        icon: const Icon(Icons.mic),
-        label: const Text('Voice Note'),
-      ),
     );
   }
 }

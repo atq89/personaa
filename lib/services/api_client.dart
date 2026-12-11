@@ -427,6 +427,38 @@ class ApiClient {
     return LifeGoal.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
 
+  Future<LifeGoal?> refreshAdaptiveGoalTip() async {
+    if (isStandalone) return local.maybeRefreshPeriodicGoalTips();
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/goals/refresh-adaptive'),
+            headers: _headers,
+            body: '{}',
+          )
+          .timeout(const Duration(seconds: 30));
+      if (res.statusCode != 200) return null;
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      final g = data['goal'];
+      if (g is Map<String, dynamic>) return LifeGoal.fromJson(g);
+    } catch (_) {}
+    return null;
+  }
+
+  Future<List<Map<String, dynamic>>> fetchReminders() async {
+    if (isStandalone) return local.fetchReminders();
+    try {
+      final res = await http
+          .get(Uri.parse('$baseUrl/reminders'), headers: _headers)
+          .timeout(const Duration(seconds: 10));
+      if (res.statusCode != 200) return const [];
+      final list = jsonDecode(res.body) as List<dynamic>;
+      return list.map((e) => Map<String, dynamic>.from(e as Map)).toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
   Future<LifeGoal> updateGoalProgress(int goalId, int progressPct) async {
     if (isStandalone) return local.updateGoalProgress(goalId, progressPct);
     final res = await http

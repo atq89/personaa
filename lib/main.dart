@@ -7,9 +7,11 @@ import 'screens/goals_screen.dart';
 import 'screens/inbox_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/setup_wizard_screen.dart';
+import 'models/assistant_models.dart';
 import 'services/api_client.dart';
 import 'services/auto_sync_service.dart';
 import 'services/device_bridge.dart';
+import 'services/voice_assistant.dart';
 import 'widgets/personaa_logo.dart';
 
 void main() {
@@ -57,7 +59,27 @@ class _AssistantShellState extends State<AssistantShell>
   final LocalAuthentication _auth = LocalAuthentication();
   final ApiClient _api = ApiClient();
   final DeviceBridge _device = DeviceBridge();
-  late final AutoSyncService _sync = AutoSyncService(api: _api, device: _device);
+  AssistantMessage? _pendingCriticalMsg;
+  int _pendingCriticalCount = 0;
+  late final AutoSyncService _sync = AutoSyncService(
+    api: _api,
+    device: _device,
+    onCriticalAlert: (msg, count) {
+      if (!mounted) return;
+      if (_locked) {
+        _pendingCriticalMsg = msg;
+        _pendingCriticalCount = count;
+        return;
+      }
+      VoiceAssistant.runInteractiveCriticalFlow(
+        context,
+        api: _api,
+        device: _device,
+        msg: msg,
+        totalCount: count,
+      );
+    },
+  );
 
   @override
   void initState() {
@@ -94,10 +116,23 @@ class _AssistantShellState extends State<AssistantShell>
         options: const AuthenticationOptions(biometricOnly: false, stickyAuth: true),
       );
       if (ok && mounted) {
+        final pendingMsg = _pendingCriticalMsg;
+        final pendingCount = _pendingCriticalCount;
         setState(() {
           _locked = false;
           _lockError = null;
+          _pendingCriticalMsg = null;
+          _pendingCriticalCount = 0;
         });
+        if (pendingMsg != null) {
+          VoiceAssistant.runInteractiveCriticalFlow(
+            context,
+            api: _api,
+            device: _device,
+            msg: pendingMsg,
+            totalCount: pendingCount,
+          );
+        }
       }
     } on MissingPluginException {
       if (mounted) setState(() => _locked = false);
@@ -203,6 +238,15 @@ class _AssistantShellState extends State<AssistantShell>
       appBar: AppBar(
         title: const PersonaaLogo(size: 30),
         actions: [
+          IconButton(
+            tooltip: 'Quick Voice Command',
+            onPressed: () => VoiceAssistant.runQuickVoiceCommand(
+              context,
+              api: _api,
+              device: _device,
+            ),
+            icon: const Icon(Icons.mic),
+          ),
           ValueListenableBuilder<String>(
             valueListenable: _sync.statusText,
             builder: (_, status, _) => TextButton.icon(

@@ -613,6 +613,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, sorted(st["appointments"], key=lambda a: a.get("start_iso", "")))
             elif path == "/goals":
                 self._send_json(200, list(reversed(st["goals"])))
+            elif path == "/reminders":
+                self._send_json(200, st.get("reminders", []))
             elif path == "/voices/kokoro":
                 self._send_json(200, KOKORO_VOICES)
             else:
@@ -976,25 +978,80 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/goals":
+                g_title = str(body.get("title", ""))
+                g_cat = str(body.get("category", "personal"))
+                g_prio = str(body.get("priority", "serious"))
+                is_ex = any(w in f"{g_title} {g_cat}".lower() for w in ("exercise", "workout", "pushup", "walk", "run", "gym", "fitness", "رياضة", "تمرين"))
                 tip = ollama_chat(
-                    f"Give 1 short actionable tip for goal '{body.get('title')}' (category: {body.get('category')}, priority: {body.get('priority')})."
-                ) or "Break this into one 20-minute session today."
+                    f"Give 1 short actionable spoken hint (1-2 sentences) for goal '{g_title}' "
+                    f"(category: {g_cat}, priority: {g_prio}). "
+                    + ("If fitness/exercise, give exact reps/activity like 'do 10 pushups and a 10-min walk right now'." if is_ex else "")
+                ) or ("It's time to exercise! Do 10 pushups, 15 squats, or a 10-minute walk now." if is_ex else "Break this into one 20-minute session today.")
                 row = {
                     "id": _alloc_id(st),
-                    "title": str(body.get("title", "")),
-                    "category": str(body.get("category", "personal")),
+                    "title": g_title,
+                    "category": g_cat,
                     "target_date": str(body.get("target_date", "")),
                     "progress_pct": 0,
                     "reminder_hhmm": str(body.get("reminder_hhmm", "09:00")),
                     "last_tip": tip,
+                    "last_tip_at": datetime.now().isoformat(),
                     "status": "active",
-                    "priority": str(body.get("priority", "serious")),
+                    "priority": g_prio,
                     "horizon": str(body.get("horizon", "lifetime")),
                 }
                 st["goals"].append(row)
                 _record_lifestyle_signal(st, goal_category=row["category"], topic=f"goal:{row['priority']}:{row['title']}")
                 _save_state(st)
                 self._send_json(200, row)
+                return
+
+            if path == "/goals/refresh-adaptive":
+                now = datetime.now()
+                prof = st["profile"]
+                if _is_in_sleep_hours(now, str(prof.get("sleep_start", "23:00")), str(prof.get("sleep_end", "07:00"))):
+                    self._send_json(200, {"goal": None})
+                    return
+                intervals = {"critical": 4, "serious": 12, "good_to_do": 24, "fun": 48}
+                pref_hours = st.get("lifestyle_memory", {}).get("preferred_hours", [])
+                in_meeting = False
+                for a in st.get("appointments", []):
+                    try:
+                        if datetime.fromisoformat(a["start_iso"]) <= now < datetime.fromisoformat(a["end_iso"]):
+                            in_meeting = True
+                            break
+                    except Exception:
+                        pass
+                sorted_goals = sorted(
+                    st["goals"],
+                    key=lambda x: {"critical": 0, "serious": 1, "good_to_do": 2, "fun": 3}.get(str(x.get("priority", "serious")), 1),
+                )
+                for g in sorted_goals:
+                    if g.get("status") == "completed":
+                        continue
+                    prio = str(g.get("priority", "serious"))
+                    req_h = intervals.get(prio, 12)
+                    try:
+                        elapsed = (now - datetime.fromisoformat(str(g.get("last_tip_at", "")))).total_seconds() / 3600.0
+                    except Exception:
+                        elapsed = 999.0
+                    if elapsed < req_h:
+                        continue
+                    if in_meeting and prio != "critical":
+                        continue
+                    if prio != "critical" and pref_hours and elapsed < req_h * 2:
+                        if not any(abs(now.hour - int(h.split(":")[0])) <= 1 for h in pref_hours if ":" in str(h)):
+                            continue
+                    is_ex = any(w in f"{g.get('title', '')} {g.get('category', '')}".lower() for w in ("exercise", "workout", "pushup", "walk", "run", "gym", "fitness", "رياضة", "تمرين"))
+                    g["last_tip"] = ollama_chat(
+                        f"Give 1 concrete spoken reminder/advice (1-2 sentences) for goal '{g['title']}' ({prio}, {g.get('progress_pct', 0)}%, active hours: {', '.join(pref_hours) or 'flexible'}). "
+                        + ("Give exact exercise reps like 'do 10 pushups right now'." if is_ex else "")
+                    ) or g.get("last_tip", "")
+                    g["last_tip_at"] = now.isoformat()
+                    _save_state(st)
+                    self._send_json(200, {"goal": g})
+                    return
+                self._send_json(200, {"goal": None})
                 return
 
             m_coach = re.fullmatch(r"/goals/(\d+)/coach", path)
