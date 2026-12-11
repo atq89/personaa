@@ -2,6 +2,7 @@ import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
 import 'screens/agent_screen.dart';
+import 'screens/calendar_screen.dart';
 import 'screens/calls_screen.dart';
 import 'screens/goals_screen.dart';
 import 'screens/inbox_screen.dart';
@@ -228,10 +229,11 @@ class _AssistantShellState extends State<AssistantShell>
 
     final pages = [
       AgentScreen(api: _api, device: _device),
-      InboxScreen(api: _api, device: _device),
-      CallsScreen(api: _api, device: _device),
+      InboxScreen(api: _api, device: _device, sync: _sync),
+      CallsScreen(api: _api, device: _device, sync: _sync),
+      CalendarScreen(api: _api, device: _device, sync: _sync),
       GoalsScreen(api: _api),
-      SettingsScreen(api: _api, device: _device),
+      SettingsScreen(api: _api, device: _device, sync: _sync),
     ];
 
     return Scaffold(
@@ -265,6 +267,7 @@ class _AssistantShellState extends State<AssistantShell>
           NavigationDestination(icon: Icon(Icons.smart_toy), label: 'Agent'),
           NavigationDestination(icon: Icon(Icons.inbox), label: 'Inbox'),
           NavigationDestination(icon: Icon(Icons.call), label: 'Calls'),
+          NavigationDestination(icon: Icon(Icons.calendar_month), label: 'Calendar'),
           NavigationDestination(icon: Icon(Icons.flag), label: 'Goals'),
           NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),
         ],

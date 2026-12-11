@@ -222,17 +222,43 @@ class ApiClient {
     return AssistantMessage.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
 
-  Future<void> sendReply(int messageId, String replyText) async {
-    if (isStandalone) return local.sendReply(messageId, replyText);
+  Future<String> sendReply(
+    int messageId,
+    String replyText, {
+    String? gmailAccessToken,
+    AssistantMessage? message,
+  }) async {
+    if (isStandalone) {
+      await local.sendReply(messageId, replyText);
+      if (gmailAccessToken != null &&
+          gmailAccessToken.isNotEmpty &&
+          message != null &&
+          message.channel == 'email') {
+        final ok = await local.sendGmailReply(
+          accessToken: gmailAccessToken,
+          to: message.senderAddress,
+          subject: message.subject,
+          body: replyText,
+        );
+        if (ok) return 'gmail';
+      }
+      return 'local_only';
+    }
     final res = await http
         .post(
           Uri.parse('$baseUrl/messages/$messageId/send'),
           headers: _headers,
           body: jsonEncode({'reply_text': replyText}),
         )
-        .timeout(const Duration(seconds: 12));
+        .timeout(const Duration(seconds: 20));
     if (res.statusCode != 200) {
       throw Exception('Failed to send reply (${res.statusCode})');
+    }
+    try {
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      return (data['sent_via'] ?? 'local_only').toString();
+    } catch (_) {
+      return 'local_only';
     }
   }
 
@@ -276,6 +302,45 @@ class ApiClient {
     return list
         .map((e) => AppointmentEntry.fromJson(e as Map<String, dynamic>))
         .toList();
+  }
+
+  Future<AppointmentEntry> bookAppointment({
+    required String title,
+    required String withPerson,
+    required String startIso,
+    int durationMinutes = 30,
+    String source = 'manual',
+  }) async {
+    if (isStandalone) {
+      return local.bookAppointment(
+        title: title,
+        withPerson: withPerson,
+        startIso: startIso,
+        durationMinutes: durationMinutes,
+        source: source,
+      );
+    }
+    final res = await http
+        .post(
+          Uri.parse('$baseUrl/appointments'),
+          headers: _headers,
+          body: jsonEncode({
+            'title': title,
+            'with_person': withPerson,
+            'start_iso': startIso,
+            'duration_minutes': durationMinutes,
+            'source': source,
+          }),
+        )
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) {
+      String msg = 'HTTP ${res.statusCode}';
+      try {
+        msg = ((jsonDecode(res.body) as Map)['error'] ?? msg).toString();
+      } catch (_) {}
+      throw Exception(msg);
+    }
+    return AppointmentEntry.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
 
   Future<String> buildDailyBriefing({double? lat, double? lon}) async {
@@ -507,10 +572,64 @@ class ApiClient {
           headers: _headers,
           body: jsonEncode({'access_token': accessToken}),
         )
-        .timeout(const Duration(seconds: 25));
+        .timeout(const Duration(seconds: 45));
     if (res.statusCode != 200) return 0;
     final data = jsonDecode(res.body) as Map<String, dynamic>;
     return (data['synced'] ?? 0) as int;
+  }
+
+  Future<Map<String, dynamic>> syncEmailImap({int limit = 50}) async {
+    if (isStandalone) {
+      return {
+        'ok': false,
+        'synced': 0,
+        'detail': 'Connect PC Server to sync IMAP/Outlook/Gmail unread emails.',
+      };
+    }
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/sync/email'),
+            headers: _headers,
+            body: jsonEncode({'limit': limit}),
+          )
+          .timeout(const Duration(seconds: 90));
+      if (res.statusCode != 200) {
+        return {'ok': false, 'synced': 0, 'detail': 'HTTP ${res.statusCode}'};
+      }
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      return {
+        'ok': true,
+        'synced': data['synced'] ?? 0,
+        'detail': (data['detail'] ?? 'Done').toString(),
+      };
+    } catch (e) {
+      return {'ok': false, 'synced': 0, 'detail': 'Email sync error: $e'};
+    }
+  }
+
+  Future<Map<String, dynamic>> testEmailImap() async {
+    if (isStandalone) {
+      return {
+        'ok': false,
+        'detail': 'Enter your PC Server URL first for IMAP/SMTP email sync.',
+      };
+    }
+    try {
+      final res = await http
+          .post(
+            Uri.parse('$baseUrl/sync/email/test'),
+            headers: _headers,
+            body: '{}',
+          )
+          .timeout(const Duration(seconds: 45));
+      if (res.statusCode != 200) {
+        return {'ok': false, 'detail': 'HTTP ${res.statusCode}'};
+      }
+      return jsonDecode(res.body) as Map<String, dynamic>;
+    } catch (e) {
+      return {'ok': false, 'detail': 'Email test error: $e'};
+    }
   }
 
   Future<List<Map<String, String>>> fetchKokoroVoices() async {

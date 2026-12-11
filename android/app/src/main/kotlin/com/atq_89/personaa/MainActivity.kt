@@ -4,9 +4,11 @@ import android.app.Activity
 import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
+import android.telephony.SmsManager
 import io.flutter.embedding.android.FlutterFragmentActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -168,6 +170,15 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     "drainCapturedNotifications" -> {
                         result.success(AssistantNotificationListener.drainQueue(this))
                     }
+                    "drainCapturedCalls" -> {
+                        result.success(
+                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                                AssistantCallScreeningService.drainQueue(this)
+                            } else {
+                                "[]"
+                            }
+                        )
+                    }
                     "isNotificationAccessEnabled" -> {
                         result.success(isNotificationAccessEnabled())
                     }
@@ -185,6 +196,27 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     "openApp" -> {
                         val name = call.argument<String>("name") ?: ""
                         result.success(openInstalledApp(name))
+                    }
+                    "sendSms" -> {
+                        val phone = call.argument<String>("phone") ?: ""
+                        val body = call.argument<String>("body") ?: ""
+                        if (phone.isBlank() || body.isBlank()) {
+                            result.success(false)
+                        } else {
+                            try {
+                                val mgr = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    getSystemService(SmsManager::class.java)
+                                } else {
+                                    @Suppress("DEPRECATION")
+                                    SmsManager.getDefault()
+                                }
+                                val parts = mgr.divideMessage(body)
+                                mgr.sendMultipartTextMessage(phone, null, parts, null, null)
+                                result.success(true)
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
+                        }
                     }
                     else -> result.notImplemented()
                 }

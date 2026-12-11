@@ -3,6 +3,8 @@ import 'package:flutter/services.dart';
 import 'package:flutter_contacts/flutter_contacts.dart' hide Event;
 import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
+import 'package:timezone/data/latest.dart' as tz_data;
+import 'package:timezone/timezone.dart' as tz;
 import 'package:url_launcher/url_launcher.dart';
 
 class DeviceBridge {
@@ -13,6 +15,7 @@ class DeviceBridge {
       final contacts = await Permission.contacts.status;
       final calendar = await Permission.calendarFullAccess.status;
       final phone = await Permission.phone.status;
+      final sms = await Permission.sms.status;
       final location = await Permission.locationWhenInUse.status;
       final notif = await Permission.notification.status;
       final btConnect = await Permission.bluetoothConnect.status;
@@ -21,6 +24,7 @@ class DeviceBridge {
         'Contacts': contacts.isGranted || contacts.isLimited,
         'Calendar': calendar.isGranted || calendar.isLimited,
         'Phone': phone.isGranted || phone.isLimited,
+        'SMS': sms.isGranted,
         'Location': location.isGranted || location.isLimited,
         'Notifications': notif.isGranted || notif.isLimited,
         'Nearby': (btConnect.isGranted || btConnect.isLimited) &&
@@ -31,6 +35,7 @@ class DeviceBridge {
         'Contacts': false,
         'Calendar': false,
         'Phone': false,
+        'SMS': false,
         'Location': false,
         'Notifications': false,
         'Nearby': false,
@@ -45,6 +50,7 @@ class DeviceBridge {
         if (current['Contacts'] != true) Permission.contacts,
         if (current['Calendar'] != true) Permission.calendarFullAccess,
         if (current['Phone'] != true) Permission.phone,
+        if (current['SMS'] != true) Permission.sms,
         if (current['Location'] != true) Permission.locationWhenInUse,
         if (current['Notifications'] != true) Permission.notification,
         if (current['Nearby'] != true) ...[
@@ -62,6 +68,7 @@ class DeviceBridge {
         'Contacts': false,
         'Calendar': false,
         'Phone': false,
+        'SMS': false,
         'Location': false,
         'Notifications': false,
         'Nearby': false,
@@ -111,7 +118,7 @@ class DeviceBridge {
     final cals = await _calendarPlugin.retrieveCalendars();
     final now = DateTime.now();
     final start = DateTime(now.year, now.month, now.day);
-    final end = start.add(const Duration(days: 1));
+    final end = start.add(const Duration(days: 7));
     final all = <Event>[];
     for (final cal in cals.data ?? <Calendar>[]) {
       if (cal.id == null) continue;
@@ -122,6 +129,43 @@ class DeviceBridge {
       if (res.data != null) all.addAll(res.data!);
     }
     return all;
+  }
+
+  Future<bool> addEventToDeviceCalendar({
+    required String title,
+    required DateTime start,
+    required DateTime end,
+    String description = '',
+  }) async {
+    try {
+      try {
+        tz.local;
+      } catch (_) {
+        tz_data.initializeTimeZones();
+      }
+      final perm = await _calendarPlugin.requestPermissions();
+      if (!(perm.data ?? false)) return false;
+      final cals = await _calendarPlugin.retrieveCalendars();
+      final writable = (cals.data ?? <Calendar>[])
+          .where((c) => c.id != null && c.isReadOnly != true)
+          .toList();
+      if (writable.isEmpty) return false;
+      final cal = writable.firstWhere(
+        (c) => c.isDefault == true,
+        orElse: () => writable.first,
+      );
+      final ev = Event(
+        cal.id,
+        title: title,
+        description: description,
+        start: tz.TZDateTime.from(start, tz.local),
+        end: tz.TZDateTime.from(end, tz.local),
+      );
+      final res = await _calendarPlugin.createOrUpdateEvent(ev);
+      return res?.isSuccess == true;
+    } catch (_) {
+      return false;
+    }
   }
 
   Future<bool> openInstalledApp(String appName) async {
@@ -253,6 +297,17 @@ class DeviceBridge {
       }
       return 'Could not open WhatsApp for $digits.';
     }
+
+    try {
+      if (await Permission.sms.isGranted) {
+        const ch = MethodChannel('personal_assistant/notifications');
+        final sent = await ch.invokeMethod<bool>('sendSms', {
+          'phone': '+$digits',
+          'body': body,
+        });
+        if (sent == true) return null;
+      }
+    } catch (_) {}
 
     final smsUri = Uri(
       scheme: 'sms',

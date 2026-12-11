@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
+import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
@@ -13,8 +14,14 @@ import 'setup_wizard_screen.dart';
 class SettingsScreen extends StatefulWidget {
   final ApiClient api;
   final DeviceBridge device;
+  final AutoSyncService? sync;
 
-  const SettingsScreen({super.key, required this.api, required this.device});
+  const SettingsScreen({
+    super.key,
+    required this.api,
+    required this.device,
+    this.sync,
+  });
 
   @override
   State<SettingsScreen> createState() => _SettingsScreenState();
@@ -34,6 +41,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
   final _voicePhraseCtrl = TextEditingController();
   final _geminiCtrl = TextEditingController();
   final _openAiCtrl = TextEditingController();
+  final _emailUserCtrl = TextEditingController();
+  final _emailPassCtrl = TextEditingController();
+  final _emailImapCtrl = TextEditingController();
+  final _emailSmtpCtrl = TextEditingController();
   final _haUrlCtrl = TextEditingController();
   final _haTokenCtrl = TextEditingController();
   final _twilioSidCtrl = TextEditingController();
@@ -48,6 +59,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _notifAccessEnabled = false;
   bool _geminiSet = false;
   bool _openaiSet = false;
+  bool _emailSet = false;
   bool _twilioSet = false;
   bool _loading = true;
   String _openAiVoice = 'nova';
@@ -100,6 +112,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _assistantStyle = p.assistantStyle;
         _geminiSet = p.geminiApiKeySet;
         _openaiSet = p.openaiApiKeySet;
+        _emailSet = p.emailConfigured;
+        _emailUserCtrl.text = p.emailUsername;
+        _emailImapCtrl.text = p.emailImapHost;
+        _emailSmtpCtrl.text = p.emailSmtpHost;
         _twilioSet = p.twilioConfigured;
         _kokoroVoice = p.kokoroVoice;
         _kokoroVoices = voices;
@@ -133,7 +149,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'assistant_style': _assistantStyle,
       'kokoro_voice': _kokoroVoice,
       'home_assistant_url': _haUrlCtrl.text.trim(),
+      'email_username': _emailUserCtrl.text.trim(),
+      'email_imap_host': _emailImapCtrl.text.trim(),
+      'email_smtp_host': _emailSmtpCtrl.text.trim(),
+      'email_imap_port': 993,
+      'email_smtp_port': _emailSmtpCtrl.text.toLowerCase().contains('office365') ||
+              _emailSmtpCtrl.text.toLowerCase().contains('outlook')
+          ? 587
+          : 465,
     };
+    if (_emailPassCtrl.text.trim().isNotEmpty) {
+      payload['email_app_password'] = _emailPassCtrl.text.trim();
+    }
     if (_haTokenCtrl.text.trim().isNotEmpty) {
       payload['home_assistant_token'] = _haTokenCtrl.text.trim();
     }
@@ -161,6 +188,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await widget.api.updateProfile(payload);
       _geminiCtrl.clear();
       _openAiCtrl.clear();
+      _emailPassCtrl.clear();
       _twilioSidCtrl.clear();
       _twilioTokenCtrl.clear();
       await _load();
@@ -509,16 +537,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
           label: const Text('Test PC Server Connection'),
         ),
         if (_kokoroVoices.isNotEmpty) ...[
-          const SizedBox(height: 8),
-        TextField(
-          controller: _voicePhraseCtrl,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Voice Security Passphrase (optional)',
-            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
-          ),
-        ),
-        const SizedBox(height: 12),
+          const SizedBox(height: 12),
           DropdownButtonFormField<String>(
             initialValue: _kokoroVoices.any((v) => v['id'] == _kokoroVoice)
                 ? _kokoroVoice
@@ -583,6 +602,89 @@ class _SettingsScreenState extends State<SettingsScreen> {
             labelText: 'Home Assistant Token (optional)',
           ),
         ),
+        const Divider(height: 24),
+        const Text(
+          'Email Sync & Direct Send (Gmail / Outlook / Work IMAP)',
+          style: TextStyle(fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 8,
+          children: [
+            ActionChip(
+              label: const Text('Gmail Preset'),
+              onPressed: () => setState(() {
+                _emailImapCtrl.text = 'imap.gmail.com';
+                _emailSmtpCtrl.text = 'smtp.gmail.com';
+              }),
+            ),
+            ActionChip(
+              label: const Text('Outlook / O365 Preset'),
+              onPressed: () => setState(() {
+                _emailImapCtrl.text = 'outlook.office365.com';
+                _emailSmtpCtrl.text = 'smtp.office365.com';
+              }),
+            ),
+            if (widget.sync != null)
+              ActionChip(
+                label: const Text('Connect Google / Gmail (OAuth)'),
+                onPressed: () async {
+                  final err = await widget.sync!.connectGmail();
+                  if (!context.mounted) return;
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(content: Text(err ?? 'Gmail connected & synced!')),
+                  );
+                },
+              ),
+          ],
+        ),
+        TextField(
+          controller: _emailUserCtrl,
+          decoration: InputDecoration(
+            labelText: _emailSet
+                ? 'Email Account (configured: ${_emailUserCtrl.text})'
+                : 'Email Address (for IMAP/SMTP)',
+          ),
+        ),
+        TextField(
+          controller: _emailPassCtrl,
+          obscureText: true,
+          decoration: InputDecoration(
+            labelText: _emailSet
+                ? 'Email App Password (leave blank to keep)'
+                : 'Email App Password',
+          ),
+        ),
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                controller: _emailImapCtrl,
+                decoration: const InputDecoration(labelText: 'IMAP Host'),
+              ),
+            ),
+            const SizedBox(width: 8),
+            Expanded(
+              child: TextField(
+                controller: _emailSmtpCtrl,
+                decoration: const InputDecoration(labelText: 'SMTP Host'),
+              ),
+            ),
+          ],
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: () async {
+            await _save();
+            final res = await widget.api.syncEmailImap();
+            if (!context.mounted) return;
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text((res['detail'] ?? 'Done').toString())),
+            );
+          },
+          icon: const Icon(Icons.mark_email_read),
+          label: const Text('Save & Sync All Unread Emails Now'),
+        ),
         const SizedBox(height: 16),
         FilledButton(onPressed: _save, child: const Text('Save Settings')),
         const SizedBox(height: 8),
@@ -596,7 +698,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
             );
           },
-          child: const Text('Grant Contacts, Calendar & Phone Permissions'),
+          child: const Text('Grant Contacts, Calendar, Phone & SMS Permissions'),
         ),
         const SizedBox(height: 8),
         OutlinedButton(

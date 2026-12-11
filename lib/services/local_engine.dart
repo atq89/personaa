@@ -777,12 +777,44 @@ class LocalEngine {
     return added;
   }
 
+  Future<bool> sendGmailReply({
+    required String accessToken,
+    required String to,
+    required String subject,
+    required String body,
+  }) async {
+    final emailMatch = RegExp(r'[\w.+-]+@[\w-]+\.[\w.-]+').firstMatch(to);
+    final recipient = emailMatch?.group(0) ?? to.trim();
+    if (!recipient.contains('@') || accessToken.isEmpty) return false;
+    final cleanSubj = subject.toLowerCase().startsWith('re:')
+        ? subject
+        : 'Re: ${subject.isEmpty ? "Message" : subject}';
+    final rawMsg =
+        'To: $recipient\r\nSubject: $cleanSubj\r\nContent-Type: text/plain; charset="utf-8"\r\n\r\n$body';
+    final encoded = base64UrlEncode(utf8.encode(rawMsg));
+    try {
+      final res = await http
+          .post(
+            Uri.parse('https://gmail.googleapis.com/gmail/v1/users/me/messages/send'),
+            headers: {
+              'Authorization': 'Bearer $accessToken',
+              'Content-Type': 'application/json',
+            },
+            body: jsonEncode({'raw': encoded}),
+          )
+          .timeout(const Duration(seconds: 12));
+      return res.statusCode == 200;
+    } catch (_) {
+      return false;
+    }
+  }
+
   Future<int> syncGmail(String accessToken) async {
     try {
       final listResp = await http
           .get(
             Uri.parse(
-              'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=10',
+              'https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=25',
             ),
             headers: {'Authorization': 'Bearer $accessToken'},
           )

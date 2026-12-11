@@ -19,6 +19,7 @@ class _AgentScreenState extends State<AgentScreen> {
   final List<Map<String, String>> _history = [];
   bool _sending = false;
   bool _voiceOn = true;
+  GoalDraftSession? _goalSession;
 
   @override
   void initState() {
@@ -36,6 +37,7 @@ class _AgentScreenState extends State<AgentScreen> {
   }
 
   static const _quickPrompts = [
+    'Set a new goal',
     'Daily briefing',
     'Summarize critical & action needed messages',
     'Summarize all my calls',
@@ -74,6 +76,66 @@ class _AgentScreenState extends State<AgentScreen> {
       _sending = true;
     });
     try {
+      // 1. Active step-by-step goal conversation turn
+      if (_goalSession != null) {
+        final nextPrompt = _goalSession!.advance(trimmed);
+        if (_goalSession!.cancelled) {
+          _goalSession = null;
+          final msg = nextPrompt ?? 'Cancelled.';
+          if (!mounted) return;
+          setState(() {
+            _history.add({'role': 'assistant', 'text': msg});
+            _sending = false;
+          });
+          if (_voiceOn) VoiceService.speak(msg, vault: widget.api.local.vault, force: true);
+          return;
+        }
+        if (_goalSession!.finished) {
+          final draft = _goalSession!;
+          _goalSession = null;
+          final created = await widget.api.createGoal(
+            title: draft.title,
+            category: draft.category,
+            targetDate: draft.targetDate,
+            reminderHhmm: draft.reminderHhmm,
+            priority: draft.priority,
+            horizon: draft.horizon,
+          );
+          final doneMsg =
+              'Added your ${created.horizon} ${created.priority} goal "${created.title}" '
+              '(${created.category}, reminder at ${created.reminderHhmm}) to Personaa!\n\n'
+              'First tip: ${created.lastTip}';
+          if (!mounted) return;
+          setState(() {
+            _history.add({'role': 'assistant', 'text': doneMsg});
+            _sending = false;
+          });
+          if (_voiceOn) VoiceService.speak(doneMsg, vault: widget.api.local.vault, force: true);
+          return;
+        }
+        final promptText = nextPrompt ?? _goalSession!.currentPrompt;
+        if (!mounted) return;
+        setState(() {
+          _history.add({'role': 'assistant', 'text': promptText});
+          _sending = false;
+        });
+        if (_voiceOn) VoiceService.speak(promptText, vault: widget.api.local.vault, force: true);
+        return;
+      }
+
+      // 2. Start a new interactive goal conversation if requested
+      if (GoalDraftSession.isGoalTrigger(trimmed)) {
+        _goalSession = GoalDraftSession.startFrom(trimmed);
+        final promptText = _goalSession!.currentPrompt;
+        if (!mounted) return;
+        setState(() {
+          _history.add({'role': 'assistant', 'text': promptText});
+          _sending = false;
+        });
+        if (_voiceOn) VoiceService.speak(promptText, vault: widget.api.local.vault, force: true);
+        return;
+      }
+
       final localReply = await _tryLocalDeviceCommand(trimmed);
       if (localReply != null) {
         if (!mounted) return;
@@ -119,12 +181,19 @@ class _AgentScreenState extends State<AgentScreen> {
           child: ListView.separated(
             scrollDirection: Axis.horizontal,
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-            itemCount: _quickPrompts.length,
+            itemCount: _goalSession != null
+                ? _goalSession!.quickOptions.length
+                : _quickPrompts.length,
             separatorBuilder: (_, _) => const SizedBox(width: 8),
-            itemBuilder: (ctx, i) => ActionChip(
-              label: Text(_quickPrompts[i]),
-              onPressed: () => _send(_quickPrompts[i]),
-            ),
+            itemBuilder: (ctx, i) {
+              final label = _goalSession != null
+                  ? _goalSession!.quickOptions[i]
+                  : _quickPrompts[i];
+              return ActionChip(
+                label: Text(label),
+                onPressed: () => _send(label),
+              );
+            },
           ),
         ),
         const Divider(height: 1),

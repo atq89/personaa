@@ -4,13 +4,20 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 
 class InboxScreen extends StatefulWidget {
   final ApiClient api;
   final DeviceBridge device;
+  final AutoSyncService? sync;
 
-  const InboxScreen({super.key, required this.api, required this.device});
+  const InboxScreen({
+    super.key,
+    required this.api,
+    required this.device,
+    this.sync,
+  });
 
   @override
   State<InboxScreen> createState() => _InboxScreenState();
@@ -86,16 +93,30 @@ class _InboxScreenState extends State<InboxScreen> {
       ),
     );
     if (confirmed != true) return;
-    await widget.api.sendReply(msg.id, ctrl.text);
-    final err = await widget.device.launchEmailOrSms(
-      channel: msg.channel,
-      address: msg.senderAddress,
-      senderName: msg.senderName,
-      subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
-      body: ctrl.text,
+    final token = await widget.sync?.getGmailAccessToken();
+    final sentVia = await widget.api.sendReply(
+      msg.id,
+      ctrl.text,
+      gmailAccessToken: token,
+      message: msg,
     );
-    if (err != null && mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+    if (sentVia == 'smtp' || sentVia == 'gmail') {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Email sent directly to ${msg.senderName} ($sentVia)!')),
+        );
+      }
+    } else {
+      final err = await widget.device.launchEmailOrSms(
+        channel: msg.channel,
+        address: msg.senderAddress,
+        senderName: msg.senderName,
+        subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
+        body: ctrl.text,
+      );
+      if (err != null && mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
+      }
     }
     await _load();
   }
@@ -282,6 +303,17 @@ class _InboxScreenState extends State<InboxScreen> {
                               Padding(
                                 padding: const EdgeInsets.only(right: 8),
                                 child: ActionChip(
+                                  avatar: const Icon(Icons.sync, size: 16),
+                                  label: const Text('Sync All'),
+                                  onPressed: () async {
+                                    await widget.sync?.syncNow();
+                                    await _load();
+                                  },
+                                ),
+                              ),
+                              Padding(
+                                padding: const EdgeInsets.only(right: 8),
+                                child: ActionChip(
                                   avatar: const Icon(Icons.mic, size: 16),
                                   label: const Text('Voice Note'),
                                   onPressed: _pickAndTranscribeVoiceNote,
@@ -439,25 +471,51 @@ class _InboxScreenState extends State<InboxScreen> {
                                                 const Spacer(),
                                                 TextButton(
                                                   onPressed: () async {
-                                                    await widget.api.sendReply(
-                                                        m.id, m.suggestedReply);
-                                                    final err = await widget.device
-                                                        .launchEmailOrSms(
-                                                      channel: m.channel,
-                                                      address: m.senderAddress,
-                                                      senderName: m.senderName,
-                                                      subject: m.subject.isEmpty
-                                                          ? 'Re: Message'
-                                                          : 'Re: ${m.subject}',
-                                                      body: m.suggestedReply,
+                                                    final token = await widget
+                                                        .sync
+                                                        ?.getGmailAccessToken();
+                                                    final sentVia =
+                                                        await widget.api
+                                                            .sendReply(
+                                                      m.id,
+                                                      m.suggestedReply,
+                                                      gmailAccessToken: token,
+                                                      message: m,
                                                     );
-                                                    if (err != null &&
-                                                        context.mounted) {
-                                                      ScaffoldMessenger.of(
-                                                              context)
-                                                          .showSnackBar(SnackBar(
-                                                              content:
-                                                                  Text(err)));
+                                                    if (sentVia == 'smtp' ||
+                                                        sentVia == 'gmail') {
+                                                      if (context.mounted) {
+                                                        ScaffoldMessenger.of(
+                                                                context)
+                                                            .showSnackBar(SnackBar(
+                                                                content: Text(
+                                                                    'Email sent directly to ${m.senderName} ($sentVia)!')));
+                                                      }
+                                                    } else {
+                                                      final err =
+                                                          await widget.device
+                                                              .launchEmailOrSms(
+                                                        channel: m.channel,
+                                                        address:
+                                                            m.senderAddress,
+                                                        senderName:
+                                                            m.senderName,
+                                                        subject: m.subject
+                                                                .isEmpty
+                                                            ? 'Re: Message'
+                                                            : 'Re: ${m.subject}',
+                                                        body: m.suggestedReply,
+                                                      );
+                                                      if (err != null &&
+                                                          context.mounted) {
+                                                        ScaffoldMessenger.of(
+                                                                context)
+                                                            .showSnackBar(
+                                                                SnackBar(
+                                                                    content:
+                                                                        Text(
+                                                                            err)));
+                                                      }
                                                     }
                                                     await _load();
                                                   },

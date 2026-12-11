@@ -1,14 +1,16 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_service.dart';
 
 class CallsScreen extends StatefulWidget {
   final ApiClient api;
   final DeviceBridge? device;
+  final AutoSyncService? sync;
 
-  const CallsScreen({super.key, required this.api, this.device});
+  const CallsScreen({super.key, required this.api, this.device, this.sync});
 
   @override
   State<CallsScreen> createState() => _CallsScreenState();
@@ -46,13 +48,37 @@ class _CallsScreenState extends State<CallsScreen> {
     }
   }
 
-  Future<void> _startFreeCall() async {
+  Future<void> _sendCallbackMessage(String callerNumber, String channel) async {
+    final prof = await widget.api.fetchProfile();
+    final owner = prof.name.trim().isEmpty ? 'User' : prof.name.trim();
+    final msg =
+        "Hi, this is $owner's Assistant. $owner missed your call — how can I help you? "
+        'Please reply with your request or preferred time and I will book an appointment on $owner\'s calendar.';
+    final err = await widget.device?.launchEmailOrSms(
+      channel: channel,
+      address: callerNumber,
+      senderName: callerNumber,
+      subject: 'Callback from $owner',
+      body: msg,
+    );
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            err ?? 'Sent Assistant callback to $callerNumber via $channel!',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _startFreeCall({String callerNumber = 'In-App Caller'}) async {
     final callSid = 'free_${DateTime.now().millisecondsSinceEpoch}';
     final speechCtrl = TextEditingController();
     final log = <String>[];
     final first = await widget.api.freeCallTurn(
       callSid: callSid,
-      callerNumber: 'In-App Caller',
+      callerNumber: callerNumber,
       speech: '',
     );
     log.add('Assistant: ${first['say']}');
@@ -148,6 +174,7 @@ class _CallsScreenState extends State<CallsScreen> {
     );
     VoiceService.stop();
     await widget.api.hangUpCall(callSid);
+    await widget.sync?.syncNow();
     await _load();
   }
 
@@ -187,6 +214,7 @@ class _CallsScreenState extends State<CallsScreen> {
                   : RefreshIndicator(
                       onRefresh: _load,
                       child: ListView.builder(
+                        padding: const EdgeInsets.only(bottom: 84),
                         itemCount: _calls.length,
                         itemBuilder: (ctx, i) {
                           final c = _calls[i];
@@ -201,7 +229,7 @@ class _CallsScreenState extends State<CallsScreen> {
                                   : null,
                               children: [
                                 Padding(
-                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
                                   child: Align(
                                     alignment: Alignment.centerLeft,
                                     child: Text(
@@ -209,6 +237,38 @@ class _CallsScreenState extends State<CallsScreen> {
                                           ? 'No transcript recorded.'
                                           : c.transcript,
                                     ),
+                                  ),
+                                ),
+                                Padding(
+                                  padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                                  child: Wrap(
+                                    spacing: 8,
+                                    runSpacing: 6,
+                                    children: [
+                                      ActionChip(
+                                        avatar: const Icon(Icons.record_voice_over, size: 16),
+                                        label: const Text('AI Voice Callback'),
+                                        onPressed: () => _startFreeCall(
+                                          callerNumber: c.callerNumber,
+                                        ),
+                                      ),
+                                      ActionChip(
+                                        avatar: const Icon(Icons.chat, size: 16),
+                                        label: const Text('WhatsApp Callback'),
+                                        onPressed: () => _sendCallbackMessage(
+                                          c.callerNumber,
+                                          'whatsapp',
+                                        ),
+                                      ),
+                                      ActionChip(
+                                        avatar: const Icon(Icons.sms, size: 16),
+                                        label: const Text('SMS Callback'),
+                                        onPressed: () => _sendCallbackMessage(
+                                          c.callerNumber,
+                                          'sms',
+                                        ),
+                                      ),
+                                    ],
                                   ),
                                 ),
                               ],

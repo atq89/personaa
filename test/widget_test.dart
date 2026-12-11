@@ -3,6 +3,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:personaa/main.dart';
 import 'package:personaa/services/local_engine.dart';
 import 'package:personaa/services/pii_guard.dart';
+import 'package:personaa/services/voice_assistant.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -204,5 +205,18 @@ void main() {
     expect(bizMask.maskedText, isNot(contains('SA0380000000608010167519')));
     expect(bizMask.maskedText, isNot(contains('Project Falcon')));
     expect(PiiGuard.unmask(bizMask.maskedText, bizMask.tokenMap), bizText);
+
+    // Step-by-step interactive goal session
+    expect(GoalDraftSession.isGoalTrigger('Set a new goal'), isTrue);
+    final draft = GoalDraftSession.startFrom('Set a goal to exercise 15 mins');
+    expect(draft.step, GoalStep.category);
+    expect(draft.advance('Health'), contains('criticality'));
+    expect(draft.advance('Critical'), contains('timeline'));
+    expect(draft.advance('Daily'), contains('reminder time'));
+    expect(draft.advance('6 pm'), contains('target date'));
+    expect(draft.advance('None'), isNull);
+    expect(draft.finished, isTrue);
+    expect(draft.reminderHhmm, '18:00');
+    expect(draft.priority, 'critical');
   });
 }

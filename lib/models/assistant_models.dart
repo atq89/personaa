@@ -19,6 +19,10 @@ class AssistantProfile {
   final bool piiMaskingEnabled;
   final String assistantStyle;
   final String confidentialTerms;
+  final bool emailConfigured;
+  final String emailUsername;
+  final String emailImapHost;
+  final String emailSmtpHost;
 
   const AssistantProfile({
     required this.name,
@@ -41,6 +45,10 @@ class AssistantProfile {
     this.piiMaskingEnabled = true,
     this.assistantStyle = 'mate',
     this.confidentialTerms = '',
+    this.emailConfigured = false,
+    this.emailUsername = '',
+    this.emailImapHost = '',
+    this.emailSmtpHost = '',
   });
 
   factory AssistantProfile.fromJson(Map<String, dynamic> json) => AssistantProfile(
@@ -64,6 +72,10 @@ class AssistantProfile {
         piiMaskingEnabled: (json['pii_masking_enabled'] ?? 1) == 1,
         assistantStyle: (json['assistant_style'] ?? 'mate') as String,
         confidentialTerms: (json['confidential_terms'] ?? '') as String,
+        emailConfigured: (json['email_configured'] ?? false) as bool,
+        emailUsername: (json['email_username'] ?? '') as String,
+        emailImapHost: (json['email_imap_host'] ?? '') as String,
+        emailSmtpHost: (json['email_smtp_host'] ?? '') as String,
       );
 
   Map<String, dynamic> toJson() => {

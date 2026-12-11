@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:google_sign_in/google_sign_in.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
 import 'api_client.dart';
 import 'device_bridge.dart';
@@ -17,7 +18,10 @@ class AutoSyncService with WidgetsBindingObserver {
   final void Function(AssistantMessage latest, int count)? onCriticalAlert;
 
   final GoogleSignIn _googleSignIn = GoogleSignIn(
-    scopes: const ['https://www.googleapis.com/auth/gmail.readonly'],
+    scopes: const [
+      'https://www.googleapis.com/auth/gmail.readonly',
+      'https://www.googleapis.com/auth/gmail.send',
+    ],
   );
 
   Timer? _timer;
@@ -61,11 +65,26 @@ class AutoSyncService with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> connectGmail() async {
-    final account = await _googleSignIn.signIn();
-    if (account == null) return false;
-    await syncNow();
-    return true;
+  Future<String?> connectGmail() async {
+    try {
+      final account = await _googleSignIn.signIn();
+      if (account == null) return 'Google sign-in was cancelled.';
+      await syncNow();
+      return null;
+    } catch (e) {
+      return 'Google Sign-In failed ($e). Check OAuth SHA-1 or use IMAP/App Password below.';
+    }
+  }
+
+  Future<String?> getGmailAccessToken() async {
+    try {
+      final account = await _googleSignIn.signInSilently();
+      if (account == null) return null;
+      final auth = await account.authentication;
+      return auth.accessToken;
+    } catch (_) {
+      return null;
+    }
   }
 
   Future<void> checkProactiveAlerts() async {
@@ -197,6 +216,34 @@ class AutoSyncService with WidgetsBindingObserver {
           .toList();
       await api.syncCalendarEvents(payload);
 
+      // Two-way calendar sync: push AI-booked appointments back to Android Calendar
+      try {
+        final prefs = await SharedPreferences.getInstance();
+        final syncedIds =
+            (prefs.getStringList('synced_to_device_cal_ids') ?? <String>[]).toSet();
+        final appts = await api.fetchAppointments();
+        for (final a in appts) {
+          if (a.source == 'device_calendar') continue;
+          if (syncedIds.contains('${a.id}')) continue;
+          final s = DateTime.tryParse(a.startIso);
+          final e = DateTime.tryParse(a.endIso);
+          if (s != null && e != null) {
+            final ok = await device.addEventToDeviceCalendar(
+              title: a.title,
+              start: s,
+              end: e,
+              description: a.withPerson.isNotEmpty ? 'With ${a.withPerson}' : '',
+            );
+            if (ok) syncedIds.add('${a.id}');
+          }
+        }
+        await prefs.setStringList('synced_to_device_cal_ids', syncedIds.toList());
+      } catch (_) {}
+
+      if (!api.isStandalone) {
+        await api.syncEmailImap();
+      }
+
       final account = await _googleSignIn.signInSilently();
       if (account != null) {
         final auth = await account.authentication;
@@ -224,6 +271,30 @@ class AutoSyncService with WidgetsBindingObserver {
         }
       } on PlatformException {
         // Not running on Android or notification access not yet granted.
+      } on MissingPluginException {
+        // Non-Android platform.
+      }
+
+      try {
+        final rawCalls =
+            await _notifChannel.invokeMethod<String>('drainCapturedCalls');
+        if (rawCalls != null && rawCalls.isNotEmpty) {
+          final calls = jsonDecode(rawCalls) as List<dynamic>;
+          for (final item in calls) {
+            final c = item as Map<String, dynamic>;
+            final num = (c['caller_number'] ?? '').toString().trim();
+            final sid = (c['call_sid'] ?? '').toString().trim();
+            if (num.isNotEmpty && sid.isNotEmpty) {
+              await api.freeCallTurn(
+                callSid: sid,
+                callerNumber: num,
+                speech: '',
+              );
+            }
+          }
+        }
+      } on PlatformException {
+        // Non-Android / call screening disabled.
       } on MissingPluginException {
         // Non-Android platform.
       }

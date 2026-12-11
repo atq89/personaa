@@ -10,7 +10,12 @@ from __future__ import annotations
 import base64
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
+import email
+from email.header import decode_header
+from email.message import EmailMessage
+from email.utils import parseaddr
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import imaplib
 import importlib.util
 import io
 import json
@@ -19,6 +24,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import smtplib
 import subprocess
 import threading
 import time
@@ -94,6 +100,18 @@ def _default_state() -> dict[str, Any]:
             "gemini_api_key_set": False,
             "openai_api_key_set": False,
             "twilio_configured": False,
+            "email_configured": False,
+            "email_username": "",
+            "email_imap_host": "",
+            "email_smtp_host": "",
+        },
+        "email_secrets": {
+            "imap_host": "",
+            "imap_port": 993,
+            "smtp_host": "",
+            "smtp_port": 465,
+            "username": "",
+            "app_password": "",
         },
         "messages": [],
         "calls": [],
@@ -475,6 +493,131 @@ def _ingest_message_locked(
     return row
 
 
+def _decode_mime_header(val: Any) -> str:
+    if not val:
+        return ""
+    parts: list[str] = []
+    for chunk, enc in decode_header(str(val)):
+        if isinstance(chunk, bytes):
+            parts.append(chunk.decode(enc or "utf-8", errors="replace"))
+        else:
+            parts.append(str(chunk))
+    return "".join(parts).strip()
+
+
+def _extract_email_body(msg: email.message.Message) -> str:
+    if msg.is_multipart():
+        for part in msg.walk():
+            ctype = part.get_content_type()
+            disp = str(part.get("Content-Disposition") or "")
+            if ctype == "text/plain" and "attachment" not in disp.lower():
+                payload = part.get_payload(decode=True)
+                if payload:
+                    charset = part.get_content_charset() or "utf-8"
+                    return payload.decode(charset, errors="replace").strip()
+        for part in msg.walk():
+            if part.get_content_type() == "text/html":
+                payload = part.get_payload(decode=True)
+                if payload:
+                    charset = part.get_content_charset() or "utf-8"
+                    html = payload.decode(charset, errors="replace")
+                    return re.sub(r"<[^>]+>", " ", html).strip()
+    else:
+        payload = msg.get_payload(decode=True)
+        if payload:
+            charset = msg.get_content_charset() or "utf-8"
+            return payload.decode(charset, errors="replace").strip()
+    return ""
+
+
+def _sync_imap_locked(st: dict[str, Any], limit: int = 50) -> tuple[int, str]:
+    sec = st.get("email_secrets") or {}
+    host = str(sec.get("imap_host", "")).strip()
+    port = int(sec.get("imap_port", 993) or 993)
+    user = str(sec.get("username", "")).strip()
+    pwd = str(sec.get("app_password", "")).strip()
+    if not (host and user and pwd):
+        return 0, "IMAP email not configured."
+
+    added = 0
+    try:
+        with imaplib.IMAP4_SSL(host, port) as mail:
+            mail.login(user, pwd)
+            mail.select("INBOX", readonly=True)
+            typ, data = mail.search(None, "UNSEEN")
+            if typ != "OK" or not data or not data[0]:
+                return 0, "Connected cleanly (0 unread emails)."
+            ids = data[0].split()
+            existing_ids = {m.get("external_id") for m in st["messages"]}
+            for msg_num in reversed(ids[-limit:]):
+                _, msg_data = mail.fetch(msg_num, "(BODY.PEEK[])")
+                if not msg_data or not isinstance(msg_data[0], tuple):
+                    continue
+                msg = email.message_from_bytes(msg_data[0][1])
+                msg_id = _decode_mime_header(msg.get("Message-ID")) or f"{user}:{msg_num.decode(errors='ignore')}"
+                ext_id = f"imap:{msg_id}"
+                if ext_id in existing_ids:
+                    continue
+                frm = _decode_mime_header(msg.get("From")) or "Unknown"
+                _, frm_addr = parseaddr(frm)
+                subj = _decode_mime_header(msg.get("Subject")) or "(No subject)"
+                to_h = _decode_mime_header(msg.get("To"))
+                cc_h = _decode_mime_header(msg.get("Cc"))
+                body_text = _extract_email_body(msg) or subj
+                row = _ingest_message_locked(
+                    st,
+                    chan="email",
+                    sname=frm,
+                    saddr=frm_addr or frm,
+                    subj=subj,
+                    text=body_text[:4000],
+                    ext_id=ext_id,
+                    to_header=to_h,
+                    cc_header=cc_h,
+                )
+                row["message_id_header"] = msg_id
+                existing_ids.add(ext_id)
+                added += 1
+        return added, f"Synced {added} unread emails via IMAP."
+    except Exception as exc:
+        return 0, f"IMAP error: {exc}"
+
+
+def _send_smtp_email(st: dict[str, Any], to_addr: str, subject: str, body: str, in_reply_to: str = "") -> tuple[bool, str]:
+    sec = st.get("email_secrets") or {}
+    host = str(sec.get("smtp_host", "")).strip()
+    port = int(sec.get("smtp_port", 465) or 465)
+    user = str(sec.get("username", "")).strip()
+    pwd = str(sec.get("app_password", "")).strip()
+    _, clean_to = parseaddr(to_addr)
+    recipient = clean_to or to_addr.strip()
+    if not (host and user and pwd and "@" in recipient):
+        return False, "SMTP not configured or invalid recipient"
+
+    msg = EmailMessage()
+    msg["From"] = user
+    msg["To"] = recipient
+    msg["Subject"] = subject if subject.lower().startswith("re:") else f"Re: {subject or 'Message'}"
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
+    msg.set_content(body)
+
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=15) as server:
+                server.login(user, pwd)
+                server.send_message(msg)
+        else:
+            with smtplib.SMTP(host, port, timeout=15) as server:
+                server.starttls()
+                server.login(user, pwd)
+                server.send_message(msg)
+        return True, "sent_via_smtp"
+    except Exception as exc:
+        return False, str(exc)
+
+
 def _fetch_weather(lat: float, lon: float, city: str) -> dict[str, Any]:
     try:
         url = (
@@ -629,9 +772,26 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         with STATE_LOCK:
             st = _load_state()
             if path == "/profile":
+                sec = st.setdefault("email_secrets", _default_state()["email_secrets"])
+                for sk, pk in (
+                    ("imap_host", "email_imap_host"),
+                    ("smtp_host", "email_smtp_host"),
+                    ("username", "email_username"),
+                ):
+                    if pk in body:
+                        sec[sk] = str(body[pk]).strip()
+                if "email_imap_port" in body:
+                    sec["imap_port"] = int(body["email_imap_port"] or 993)
+                if "email_smtp_port" in body:
+                    sec["smtp_port"] = int(body["email_smtp_port"] or 465)
+                if "email_app_password" in body and str(body["email_app_password"]).strip():
+                    sec["app_password"] = str(body["email_app_password"]).strip()
                 for k, v in body.items():
-                    if k not in ("gemini_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token", "home_assistant_token"):
+                    if k not in ("gemini_api_key", "openai_api_key", "twilio_account_sid", "twilio_auth_token", "home_assistant_token", "email_app_password"):
                         st["profile"][k] = v
+                st["profile"]["email_configured"] = bool(
+                    sec.get("imap_host") and sec.get("username") and sec.get("app_password")
+                )
                 _save_state(st)
                 self._send_json(200, st["profile"])
             else:
@@ -823,12 +983,24 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             m_send = re.fullmatch(r"/messages/(\d+)/send", path)
             if m_send:
                 mid = int(m_send.group(1))
+                sent_via = "local_only"
                 for m in st["messages"]:
                     if m["id"] == mid:
-                        m["suggested_reply"] = str(body.get("reply_text", m["suggested_reply"]))
+                        reply_txt = str(body.get("reply_text", m["suggested_reply"]))
+                        m["suggested_reply"] = reply_txt
                         m["status"] = "replied"
+                        if m.get("channel") == "email" and st["profile"].get("email_configured"):
+                            ok_smtp, _ = _send_smtp_email(
+                                st,
+                                str(m.get("sender_address", "")),
+                                str(m.get("subject", "Message")),
+                                reply_txt,
+                                str(m.get("message_id_header", "")),
+                            )
+                            if ok_smtp:
+                                sent_via = "smtp"
                 _save_state(st)
-                self._send_json(200, {"ok": True})
+                self._send_json(200, {"ok": True, "sent_via": sent_via})
                 return
 
             if path == "/agent/ask":
@@ -1068,6 +1240,19 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 self._send_json(404, {"error": "Goal not found"})
                 return
 
+            if path == "/appointments":
+                title = str(body.get("title", "")).strip()
+                with_person = str(body.get("with_person", "")).strip()
+                start_iso = str(body.get("start_iso", "")).strip()
+                source = str(body.get("source", "manual")).strip()
+                appt = _book_appointment(st, title, with_person, start_iso, source=source)
+                if appt is None:
+                    self._send_json(400, {"error": "Time is during sleeping hours, invalid, or conflicts with an existing appointment."})
+                    return
+                _save_state(st)
+                self._send_json(200, appt)
+                return
+
             if path == "/sync/calendar":
                 raw_events = raw_payload if isinstance(raw_payload, list) else []
                 added = 0
@@ -1091,6 +1276,19 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, {"synced": added})
                 return
 
+            if path == "/sync/email":
+                added, detail = _sync_imap_locked(st, limit=int(body.get("limit", 50) or 50))
+                _save_state(st)
+                self._send_json(200, {"synced": added, "detail": detail})
+                return
+
+            if path == "/sync/email/test":
+                added, detail = _sync_imap_locked(st, limit=10)
+                _save_state(st)
+                ok = not detail.startswith("IMAP error:") and not detail.startswith("IMAP email not")
+                self._send_json(200, {"ok": ok, "synced": added, "detail": detail})
+                return
+
             if path == "/sync/gmail":
                 token = str(body.get("access_token", "")).strip()
                 if not token:
@@ -1099,7 +1297,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 added = 0
                 try:
                     req = urllib.request.Request(
-                        "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=10",
+                        "https://gmail.googleapis.com/gmail/v1/users/me/messages?q=is:unread&maxResults=25",
                         headers={"Authorization": f"Bearer {token}"},
                     )
                     with urllib.request.urlopen(req, timeout=12) as resp:

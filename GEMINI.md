@@ -37,7 +37,7 @@ Name: Personaa | Root: `C:\Personal Assistant\personaa\` | Repo: `https://github
 - Launch PC server (single window + tunnel): `& "C:\Personal Assistant\personaa\backend\start_pc_server.bat"`
 
 ## 4. FILE INDEX (`C:\Personal Assistant\personaa\`)
-- **App Entry & UI (`lib/`):** `main.dart`, `models/assistant_models.dart`, `screens/{agent,calls,goals,inbox,settings,setup_wizard}_screen.dart`, `widgets/personaa_logo.dart`
+- **App Entry & UI (`lib/`):** `main.dart`, `models/assistant_models.dart`, `screens/{agent,calendar,calls,goals,inbox,settings,setup_wizard}_screen.dart`, `widgets/personaa_logo.dart`
 - **Services (`lib/services/`):** `api_client.dart`, `auto_sync_service.dart`, `device_bridge.dart`, `encrypted_store.dart`, `gemini_models.dart`, `local_engine.dart`, `notification_service.dart`, `pii_guard.dart`, `secure_vault.dart`, `voice_assistant.dart`, `voice_service.dart`
 - **Android & Tests:** `android/app/build.gradle.kts`, `android/build.gradle.kts`, `android/app/src/main/AndroidManifest.xml`, `android/app/src/main/kotlin/com/atq_89/personaa/{MainActivity,AssistantNotificationListener,AssistantCallScreeningService}.kt`, `test/widget_test.dart`
 - **PC Server (`backend/`):** `pc_server.py`, `start_pc_server.bat`, `pc_requirements.txt`, `PC_SERVER_GUIDE.md`
