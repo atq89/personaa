@@ -210,7 +210,7 @@ void main() {
     expect(GoalDraftSession.isGoalTrigger('Set a new goal'), isTrue);
     final draft = GoalDraftSession.startFrom('Set a goal to exercise 15 mins');
     expect(draft.step, GoalStep.category);
-    expect(draft.advance('Health'), contains('criticality'));
+    expect(draft.advance('Health'), contains('critical'));
     expect(draft.advance('Critical'), contains('timeline'));
     expect(draft.advance('Daily'), contains('reminder time'));
     expect(draft.advance('6 pm'), contains('target date'));

@@ -397,8 +397,8 @@ class ApiClient {
           headers: _headers,
           body: jsonEncode({
             'query': query,
-            if (lat != null) 'lat': lat,
-            if (lon != null) 'lon': lon,
+            'lat': ?lat,
+            'lon': ?lon,
             'profile_hint': {
               'name': prof.name,
               'email': prof.email,
@@ -410,7 +410,7 @@ class ApiClient {
               'assistant_style': prof.assistantStyle,
             },
             if (smartDevices.isNotEmpty) 'smart_devices': smartDevices,
-            if (deviceAction != null) 'device_action': deviceAction,
+            'device_action': ?deviceAction,
             if (contactsSummary.isNotEmpty) 'phone_contacts': contactsSummary,
           }),
         )
