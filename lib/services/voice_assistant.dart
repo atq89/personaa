@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
 import 'api_client.dart';
+import 'app_i18n.dart';
 import 'device_bridge.dart';
 import 'voice_service.dart';
 
@@ -147,27 +148,103 @@ class VoiceAssistant {
           : 'Could not find an installed app matching "$target".';
     }
 
-    // 3. Send WhatsApp / Email / SMS to a contact
+    // 3. Send WhatsApp / Email / SMS to a contact (English & Arabic)
     final sendMatch = RegExp(
-      r'^(?:send|write|message|أرسل|راسل)\s+(?:a\s+)?(whatsapp|email|sms|text)\s+(?:to|إلى)\s+(.+?)\s+(?:saying|with|that|:|\-)\s*(.+)$',
+      r'^(?:send|write|message|أرسل|ارسل|راسل)\s+(?:a\s+)?(whatsapp|email|sms|text|واتساب|واتس|إيميل|ايميل|بريد|رسالة)\s+(?:to|إلى|الى|ل)\s+(.+?)\s+(?:saying|with|that|بأن|بان|نصها|تقول|:|\-)\s*(.+)$',
       caseSensitive: false,
     ).firstMatch(trimmed);
     if (sendMatch != null && device != null) {
       final rawChan = sendMatch.group(1)!.toLowerCase();
-      final channel = rawChan == 'text' ? 'sms' : rawChan;
+      final channel = (rawChan == 'text' || rawChan == 'رسالة')
+          ? 'sms'
+          : (rawChan == 'واتساب' || rawChan == 'واتس')
+              ? 'whatsapp'
+              : (rawChan == 'إيميل' || rawChan == 'ايميل' || rawChan == 'بريد')
+                  ? 'email'
+                  : rawChan;
       final recipient = sendMatch.group(2)!.trim();
       final msgBody = sendMatch.group(3)!.trim();
-      final err = await device.launchEmailOrSms(
-        channel: channel,
-        address: recipient,
-        senderName: recipient,
-        subject: 'Message',
-        body: msgBody,
-      );
-      return err ?? 'Opened $channel to send your message to $recipient.';
+      if (context.mounted) {
+        final err = await launchWithNumberFallback(
+          context,
+          device: device,
+          channel: channel,
+          address: recipient,
+          senderName: recipient,
+          subject: 'Message',
+          body: msgBody,
+        );
+        return err ?? 'Opened $channel to send your message to $recipient.';
+      }
+      return 'Could not open $channel.';
     }
 
     return null;
+  }
+
+  /// Launches WhatsApp/Email/SMS and prompts once for a missing phone number
+  /// on unsaved senders (remembering it locally for future messages).
+  static Future<String?> launchWithNumberFallback(
+    BuildContext context, {
+    required DeviceBridge device,
+    required String channel,
+    required String address,
+    required String senderName,
+    required String subject,
+    required String body,
+  }) async {
+    final err = await device.launchEmailOrSms(
+      channel: channel,
+      address: address,
+      senderName: senderName,
+      subject: subject,
+      body: body,
+    );
+    if (err == null || !err.contains('No phone number') || !context.mounted) {
+      return err;
+    }
+
+    final numCtrl = TextEditingController();
+    final entered = await showDialog<String>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text('Number for ${senderName.isEmpty ? address : senderName}'),
+        content: TextField(
+          controller: numCtrl,
+          keyboardType: TextInputType.phone,
+          decoration: const InputDecoration(
+            labelText: 'Phone / WhatsApp Number',
+            hintText: 'e.g. 0501234567 or +966501234567',
+            border: OutlineInputBorder(),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(ctx, numCtrl.text.trim()),
+            child: const Text('Save & Open'),
+          ),
+        ],
+      ),
+    );
+    Future.delayed(const Duration(milliseconds: 400), numCtrl.dispose);
+    if (entered == null || entered.isEmpty) {
+      return 'Cancelled — no phone number entered.';
+    }
+    await device.rememberPhoneNumber(
+      senderName.isEmpty ? address : senderName,
+      entered,
+    );
+    return device.launchEmailOrSms(
+      channel: channel,
+      address: entered,
+      senderName: senderName,
+      subject: subject,
+      body: body,
+    );
   }
 
   /// Global 1-tap voice command button usable from any screen.
@@ -335,7 +412,7 @@ class VoiceAssistant {
         },
       ),
     );
-    inputCtrl.dispose();
+    Future.delayed(const Duration(milliseconds: 400), inputCtrl.dispose);
   }
 
   /// Hands-free 2-step flow when a critical message arrives:
@@ -393,13 +470,23 @@ class VoiceAssistant {
                 if (ctx.mounted) Navigator.pop(ctx);
                 return;
               }
-              final err = await device.launchEmailOrSms(
-                channel: msg.channel,
-                address: msg.senderAddress,
-                senderName: msg.senderName,
-                subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
-                body: msg.suggestedReply,
-              );
+              final err = ctx.mounted
+                  ? await launchWithNumberFallback(
+                      ctx,
+                      device: device,
+                      channel: msg.channel,
+                      address: msg.senderAddress,
+                      senderName: msg.senderName,
+                      subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
+                      body: msg.suggestedReply,
+                    )
+                  : await device.launchEmailOrSms(
+                      channel: msg.channel,
+                      address: msg.senderAddress,
+                      senderName: msg.senderName,
+                      subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
+                      body: msg.suggestedReply,
+                    );
               final msgDone = err ?? 'Sent ${msg.channel} to ${msg.senderName}.';
               await VoiceService.speak(msgDone, vault: api.local.vault, force: true);
               if (ctx.mounted) Navigator.pop(ctx);
@@ -532,34 +619,64 @@ class GoalDraftSession {
   String get currentPrompt {
     switch (step) {
       case GoalStep.title:
-        return 'Sure! Let\'s set up your goal step by step.\nStep 1/6: What goal do you want to achieve? (e.g., Exercise 15 mins daily, Read 12 books)';
+        return AppI18n.t(
+          'Sure! Let\'s set up your goal step by step.\nStep 1/6: What goal do you want to achieve? (e.g., Exercise 15 mins daily, Read 12 books)',
+          'أكيد! لنضبط هدفك خطوة بخطوة.\nالخطوة 1/6: ما هو الهدف الذي تريد تحقيقه؟ (مثال: تمرين 15 دقيقة يومياً)',
+        );
       case GoalStep.category:
-        return 'Got it: "$title".\nStep 2/6: Which category fits best — Health, Career, Finance, or Personal?';
+        return AppI18n.t(
+          'Got it: "$title".\nStep 2/6: Which category fits best — Health, Career, Finance, or Personal?',
+          'تم: "$title".\nالخطوة 2/6: أي تصنيف يناسبه — صحة، عمل، مالي، أم شخصي؟',
+        );
       case GoalStep.priority:
-        return 'Category: $category.\nStep 3/6: How critical is this goal — Critical (4h reminders), Serious (12h), Good to do (24h), or Fun (48h)?';
+        return AppI18n.t(
+          'Category: $category.\nStep 3/6: How critical is this goal — Critical (4h reminders), Serious (12h), Good to do (24h), or Fun (48h)?',
+          'التصنيف: $category.\nالخطوة 3/6: ما درجة الأهمية — حرج (كل 4 ساعات)، مهم/جاد (12 ساعة)، جيد، أم ترفيه؟',
+        );
       case GoalStep.horizon:
-        return 'Criticality: $priority.\nStep 4/6: What timeline — Daily, Weekly, Monthly, Yearly, or Lifetime?';
+        return AppI18n.t(
+          'Criticality: $priority.\nStep 4/6: What timeline — Daily, Weekly, Monthly, Yearly, or Lifetime?',
+          'الأهمية: $priority.\nالخطوة 4/6: ما الإطار الزمني — يومي، أسبوعي، شهري، سنوي، أم حياتي؟',
+        );
       case GoalStep.reminder:
-        return 'Timeline: $horizon.\nStep 5/6: What daily reminder time works best? (e.g., 07:00, 18:00, or 6 pm)';
+        return AppI18n.t(
+          'Timeline: $horizon.\nStep 5/6: What daily reminder time works best? (e.g., 07:00, 18:00, or 6 pm)',
+          'الإطار الزمني: $horizon.\nالخطوة 5/6: ما وقت التذكير اليومي المناسب؟ (مثال: 07:00 أو 18:00)',
+        );
       case GoalStep.targetDate:
-        return 'Reminder at $reminderHhmm.\nStep 6/6: Any target date? (e.g., 2026-12-31, or say "None")';
+        return AppI18n.t(
+          'Reminder at $reminderHhmm.\nStep 6/6: Any target date? (e.g., 2026-12-31, or say "None")',
+          'التذكير الساعة $reminderHhmm.\nالخطوة 6/6: هل يوجد تاريخ مستهدف؟ (مثال: 2026-12-31 أو قل "لا")',
+        );
     }
   }
 
   List<String> get quickOptions {
     switch (step) {
       case GoalStep.title:
-        return const ['Exercise daily', 'Read 12 books', 'Cancel'];
+        return AppI18n.isAr
+            ? const ['تمرين يومي', 'قراءة 12 كتاب', 'إلغاء']
+            : const ['Exercise daily', 'Read 12 books', 'Cancel'];
       case GoalStep.category:
-        return const ['Health', 'Career', 'Finance', 'Personal', 'Cancel'];
+        return AppI18n.isAr
+            ? const ['صحة', 'عمل', 'مالي', 'شخصي', 'إلغاء']
+            : const ['Health', 'Career', 'Finance', 'Personal', 'Cancel'];
       case GoalStep.priority:
-        return const ['Critical', 'Serious', 'Good to do', 'Fun', 'Cancel'];
+        return AppI18n.isAr
+            ? const ['حرج', 'مهم', 'جيد', 'ترفيه', 'إلغاء']
+            : const ['Critical', 'Serious', 'Good to do', 'Fun', 'Cancel'];
       case GoalStep.horizon:
-        return const ['Daily', 'Weekly', 'Monthly', 'Yearly', 'Lifetime', 'Cancel'];
+        return AppI18n.isAr
+            ? const ['يومي', 'أسبوعي', 'شهري', 'سنوي', 'حياتي', 'إلغاء']
+            : const ['Daily', 'Weekly', 'Monthly', 'Yearly', 'Lifetime', 'Cancel'];
       case GoalStep.reminder:
-        return const ['07:00', '09:00', '18:00', '20:00', 'Cancel'];
+        return AppI18n.isAr
+            ? const ['07:00', '09:00', '18:00', '20:00', 'إلغاء']
+            : const ['07:00', '09:00', '18:00', '20:00', 'Cancel'];
       case GoalStep.targetDate:
-        return const ['None', '2026-12-31', 'Cancel'];
+        return AppI18n.isAr
+            ? const ['لا', '2026-12-31', 'إلغاء']
+            : const ['None', '2026-12-31', 'Cancel'];
     }
   }
 

@@ -1,6 +1,8 @@
 package com.atq_89.personaa
 
 import android.app.Notification
+import android.os.Build
+import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
 import org.json.JSONArray
@@ -35,19 +37,53 @@ class AssistantNotificationListener : NotificationListenerService() {
         }
     }
 
+    private fun cleanBidi(s: String?): String {
+        if (s == null) return ""
+        return s.replace(Regex("[\u200E\u200F\u202A-\u202E\u2066-\u2069]"), "").trim()
+    }
+
+    private fun extractPhoneHint(extras: Bundle, fallbackTitle: String): String {
+        val candidates = mutableListOf(
+            fallbackTitle,
+            cleanBidi(extras.getCharSequence(Notification.EXTRA_TITLE)?.toString()),
+            cleanBidi(extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString()),
+            cleanBidi(extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString())
+        )
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            val msgs = extras.getParcelableArray(Notification.EXTRA_MESSAGES)
+            msgs?.forEach { p ->
+                val b = p as? Bundle ?: return@forEach
+                candidates.add(cleanBidi(b.getCharSequence("sender")?.toString()))
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                    val person = b.getParcelable<android.app.Person>("sender_person")
+                    person?.uri?.let { candidates.add(cleanBidi(it)) }
+                    person?.name?.let { candidates.add(cleanBidi(it.toString())) }
+                }
+            }
+        }
+        val phoneRx = Regex("(?:\\+|00)?\\d[\\d\\s\\-()]{6,16}\\d")
+        for (c in candidates) {
+            val m = phoneRx.find(c)
+            if (m != null) return m.value.trim()
+        }
+        return fallbackTitle
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         val flags = sbn.notification.flags
         if ((flags and Notification.FLAG_GROUP_SUMMARY) != 0) return
         if ((flags and Notification.FLAG_ONGOING_EVENT) != 0) return
         val channel = CHANNEL_MAP[sbn.packageName] ?: return
         val extras = sbn.notification.extras
-        val title = (extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
-            ?: extras.getCharSequence(Notification.EXTRA_TITLE))?.toString()?.trim() ?: ""
-        val bigText = extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
-        val baseText = extras.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
+        val rawTitle = cleanBidi(
+            (extras.getCharSequence(Notification.EXTRA_CONVERSATION_TITLE)
+                ?: extras.getCharSequence(Notification.EXTRA_TITLE))?.toString()
+        )
+        val title = rawTitle.removePrefix("~").trim()
+        val bigText = cleanBidi(extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString())
+        val baseText = cleanBidi(extras.getCharSequence(Notification.EXTRA_TEXT)?.toString())
         val textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
-            ?.mapNotNull { it?.toString()?.trim() }
-            ?.filter { it.isNotEmpty() }
+            ?.mapNotNull { cleanBidi(it?.toString()).takeIf { s -> s.isNotEmpty() } }
             ?.joinToString("\n") ?: ""
         val text = when {
             bigText.isNotEmpty() -> bigText
@@ -61,6 +97,7 @@ class AssistantNotificationListener : NotificationListenerService() {
             return
         }
 
+        val senderAddress = extractPhoneHint(extras, title)
         val contentId = "${sbn.packageName}:${title.lowercase().hashCode()}:${text.trim().hashCode()}"
         val prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE)
         val arr = JSONArray(prefs.getString(KEY_QUEUE, "[]") ?: "[]")
@@ -72,7 +109,7 @@ class AssistantNotificationListener : NotificationListenerService() {
         val item = JSONObject().apply {
             put("channel", channel)
             put("sender_name", title)
-            put("sender_address", title)
+            put("sender_address", senderAddress)
             put("body", text)
             put("external_id", contentId)
         }

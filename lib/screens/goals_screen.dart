@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 
 class GoalsScreen extends StatefulWidget {
   final ApiClient api;
@@ -224,13 +225,13 @@ class _GoalsScreenState extends State<GoalsScreen> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
               children: [
-                for (final entry in const [
-                  ('all', 'All'),
-                  ('daily', 'Daily'),
-                  ('weekly', 'Weekly'),
-                  ('monthly', 'Monthly'),
-                  ('yearly', 'Yearly'),
-                  ('lifetime', 'Life Goals'),
+                for (final entry in [
+                  ('all', AppI18n.t('All', 'الكل')),
+                  ('daily', AppI18n.t('Daily', 'يومي')),
+                  ('weekly', AppI18n.t('Weekly', 'أسبوعي')),
+                  ('monthly', AppI18n.t('Monthly', 'شهري')),
+                  ('yearly', AppI18n.t('Yearly', 'سنوي')),
+                  ('lifetime', AppI18n.t('Life Goals', 'أهداف الحياة')),
                 ])
                   Padding(
                     padding: const EdgeInsets.only(right: 8),
@@ -390,7 +391,7 @@ class _GoalsScreenState extends State<GoalsScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _showAddDialog,
         icon: const Icon(Icons.add),
-        label: const Text('Add Goal'),
+        label: Text(AppI18n.t('Add Goal', 'إضافة هدف')),
       ),
     );
   }

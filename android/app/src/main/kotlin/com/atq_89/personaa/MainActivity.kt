@@ -105,22 +105,36 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private fun openInstalledApp(appName: String): Boolean {
         val query = appName.trim().lowercase()
         if (query.isEmpty()) return false
-        if (query == "settings" || query == "android settings") {
+        if (query == "settings" || query == "android settings" ||
+            query == "الإعدادات" || query == "اعدادات") {
             startActivity(Intent(Settings.ACTION_SETTINGS))
             return true
         }
         val knownPackages = mapOf(
             "whatsapp" to "com.whatsapp",
+            "واتساب" to "com.whatsapp",
+            "واتس اب" to "com.whatsapp",
             "whatsapp business" to "com.whatsapp.w4b",
             "gmail" to "com.google.android.gm",
+            "جيميل" to "com.google.android.gm",
             "outlook" to "com.microsoft.office.outlook",
+            "اوتلوك" to "com.microsoft.office.outlook",
             "telegram" to "org.telegram.messenger",
+            "تليجرام" to "org.telegram.messenger",
+            "تيليجرام" to "org.telegram.messenger",
             "teams" to "com.microsoft.teams",
+            "تيمز" to "com.microsoft.teams",
             "messages" to "com.google.android.apps.messaging",
+            "الرسائل" to "com.google.android.apps.messaging",
             "youtube" to "com.google.android.youtube",
+            "يوتيوب" to "com.google.android.youtube",
             "maps" to "com.google.android.apps.maps",
+            "الخرائط" to "com.google.android.apps.maps",
+            "خرائط" to "com.google.android.apps.maps",
             "chrome" to "com.android.chrome",
-            "calendar" to "com.google.android.calendar"
+            "كروم" to "com.android.chrome",
+            "calendar" to "com.google.android.calendar",
+            "التقويم" to "com.google.android.calendar"
         )
         knownPackages[query]?.let { pkg ->
             packageManager.getLaunchIntentForPackage(pkg)?.let { intent ->
@@ -253,11 +267,15 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                             return@setMethodCallHandler
                         }
                         stopPlayback()
+                        val lang = call.argument<String>("language")?.trim() ?: ""
                         val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                             putExtra(
                                 RecognizerIntent.EXTRA_LANGUAGE_MODEL,
                                 RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
                             )
+                            if (lang.isNotEmpty()) {
+                                putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+                            }
                             putExtra(
                                 RecognizerIntent.EXTRA_PROMPT,
                                 call.argument<String>("prompt") ?: "Speak to Personaa..."

@@ -1,8 +1,10 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
+import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 
 class CallsScreen extends StatefulWidget {
@@ -54,7 +56,10 @@ class _CallsScreenState extends State<CallsScreen> {
     final msg =
         'مرحباً، معك المساعد الشخصي لـ $owner. $owner لم يتمكن من الرد على اتصالك الآن — كيف أقدر أساعدك؟ أرسل طلبك أو الوقت المناسب لك وسأنسق الموعد.\n\n'
         "Hi, this is $owner's Assistant. $owner missed your call — how can I help you? Reply with your request or preferred time and I'll schedule it.";
-    final err = await widget.device?.launchEmailOrSms(
+    if (widget.device == null || !mounted) return;
+    final err = await VoiceAssistant.launchWithNumberFallback(
+      context,
+      device: widget.device!,
       channel: 'whatsapp',
       address: callerNumber,
       senderName: callerNumber,
@@ -247,14 +252,14 @@ class _CallsScreenState extends State<CallsScreen> {
                                     children: [
                                       ActionChip(
                                         avatar: const Icon(Icons.record_voice_over, size: 16),
-                                        label: const Text('AI Voice Callback'),
+                                        label: Text(AppI18n.t('AI Voice Callback', 'رد صوتي بالذكاء الاصطناعي')),
                                         onPressed: () => _startFreeCall(
                                           callerNumber: c.callerNumber,
                                         ),
                                       ),
                                       ActionChip(
                                         avatar: const Icon(Icons.chat, size: 16),
-                                        label: const Text('WhatsApp Callback (AR/EN)'),
+                                        label: Text(AppI18n.t('WhatsApp Callback (AR/EN)', 'متابعة عبر واتساب')),
                                         onPressed: () => _sendCallbackMessage(
                                           c.callerNumber,
                                         ),
@@ -271,7 +276,7 @@ class _CallsScreenState extends State<CallsScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _startFreeCall,
         icon: const Icon(Icons.call),
-        label: const Text('Free AI Call'),
+        label: Text(AppI18n.t('Free AI Call', 'مكالمة ذكاء اصطناعي')),
       ),
     );
   }

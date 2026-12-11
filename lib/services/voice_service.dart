@@ -65,13 +65,25 @@ class VoiceService {
     return true;
   }
 
+  static String _sanitizeForSpeech(String text) {
+    var out = text.replaceAll(RegExp(r'https?://\S+'), ' ');
+    out = out.replaceAll(RegExp(r'[*_`#~|•→←<>]+'), ' ');
+    out = out.replaceAll(RegExp(r'->|=>'), ', ');
+    // Strip emojis & non-speakable symbol blocks while keeping Arabic, Latin, digits, basic punctuation
+    out = out.replaceAll(
+      RegExp(r"[^\u0600-\u06FFA-Za-z0-9\s.,!?'،؛:\-\(\)%&]"),
+      ' ',
+    );
+    return out.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
   static Future<void> speak(
     String text, {
     required SecureVault vault,
     String? kokoroVoice,
     bool force = false,
   }) async {
-    final clean = text.trim();
+    final clean = _sanitizeForSpeech(text);
     if (clean.isEmpty) return;
     if (!force && !(await isEnabled())) return;
 
@@ -82,7 +94,7 @@ class VoiceService {
     final baseUrl = (prefs.getString('backend_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
     final apiToken = (prefs.getString('api_token') ?? '').trim();
 
-    // 1. Try PC Server Kokoro Neural TTS first when remote PC server is configured
+    // 1. Try PC Server dynamic local TTS (Kokoro for English + Piper for Arabic)
     if (baseUrl.isNotEmpty) {
       try {
         final res = await http

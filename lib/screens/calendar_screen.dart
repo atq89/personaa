@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 
@@ -177,15 +178,18 @@ class _CalendarScreenState extends State<CalendarScreen> {
             padding: const EdgeInsets.fromLTRB(12, 8, 12, 4),
             child: Row(
               children: [
-                const Expanded(
+                Expanded(
                   child: Text(
-                    'App + Google/Device Calendar (auto voice alerts 15m & 5m before)',
-                    style: TextStyle(fontSize: 12),
+                    AppI18n.t(
+                      'App + Google/Device Calendar (auto voice alerts 15m & 5m before)',
+                      'تقويم التطبيق وجوجل (تنبيهات صوتية قبل 15 و5 دقائق)',
+                    ),
+                    style: const TextStyle(fontSize: 12),
                   ),
                 ),
                 ActionChip(
                   avatar: const Icon(Icons.sync, size: 16),
-                  label: const Text('Sync'),
+                  label: Text(AppI18n.t('Sync', 'مزامنة')),
                   onPressed: _syncCalendar,
                 ),
               ],
@@ -250,7 +254,7 @@ class _CalendarScreenState extends State<CalendarScreen> {
       floatingActionButton: FloatingActionButton.extended(
         onPressed: _showAddDialog,
         icon: const Icon(Icons.add),
-        label: const Text('Add Event'),
+        label: Text(AppI18n.t('Add Event', 'إضافة موعد')),
       ),
     );
   }

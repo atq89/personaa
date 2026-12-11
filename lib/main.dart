@@ -10,6 +10,7 @@ import 'screens/settings_screen.dart';
 import 'screens/setup_wizard_screen.dart';
 import 'models/assistant_models.dart';
 import 'services/api_client.dart';
+import 'services/app_i18n.dart';
 import 'services/auto_sync_service.dart';
 import 'services/device_bridge.dart';
 import 'services/voice_assistant.dart';
@@ -24,20 +25,27 @@ class PersonalAssistantApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'Personaa',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorSchemeSeed: Colors.indigo,
-        useMaterial3: true,
-        cardTheme: const CardThemeData(
-          elevation: 1,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.all(Radius.circular(14)),
+    return ValueListenableBuilder<String>(
+      valueListenable: AppI18n.lang,
+      builder: (_, _, _) => MaterialApp(
+        title: 'Personaa',
+        debugShowCheckedModeBanner: false,
+        theme: ThemeData(
+          colorSchemeSeed: Colors.indigo,
+          useMaterial3: true,
+          cardTheme: const CardThemeData(
+            elevation: 1,
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.all(Radius.circular(14)),
+            ),
           ),
         ),
+        builder: (ctx, child) => Directionality(
+          textDirection: AppI18n.direction,
+          child: child ?? const SizedBox.shrink(),
+        ),
+        home: const AssistantShell(),
       ),
-      home: const AssistantShell(),
     );
   }
 }
@@ -148,6 +156,7 @@ class _AssistantShellState extends State<AssistantShell>
   }
 
   Future<void> _bootstrap() async {
+    await AppI18n.load();
     await _api.loadSavedSettings();
     await _device.requestMissingPermissions();
     try {
@@ -202,15 +211,23 @@ class _AssistantShellState extends State<AssistantShell>
               children: [
                 const PersonaaLogo(size: 56),
                 const SizedBox(height: 16),
-                const Text(
-                  'Personaa is locked.\nBackground call & message sync remains active.',
+                Text(
+                  AppI18n.t(
+                    'Personaa is locked.\nBackground call & message sync remains active.',
+                    'تطبيق بيرسونا مقفل.\nالمزامنة في الخلفية ما زالت نشطة.',
+                  ),
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 20),
                 FilledButton.icon(
                   onPressed: _unlock,
                   icon: const Icon(Icons.lock_open),
-                  label: const Text('Unlock with Biometrics / PIN'),
+                  label: Text(
+                    AppI18n.t(
+                      'Unlock with Biometrics / PIN',
+                      'فتح بالبصمة / رمز الهاتف',
+                    ),
+                  ),
                 ),
                 if (_lockError != null) ...[
                   const SizedBox(height: 12),
@@ -241,7 +258,7 @@ class _AssistantShellState extends State<AssistantShell>
         title: const PersonaaLogo(size: 30),
         actions: [
           IconButton(
-            tooltip: 'Quick Voice Command',
+            tooltip: AppI18n.t('Quick Voice Command', 'أمر صوتي سريع'),
             onPressed: () => VoiceAssistant.runQuickVoiceCommand(
               context,
               api: _api,
@@ -263,13 +280,31 @@ class _AssistantShellState extends State<AssistantShell>
       bottomNavigationBar: NavigationBar(
         selectedIndex: _index,
         onDestinationSelected: (i) => setState(() => _index = i),
-        destinations: const [
-          NavigationDestination(icon: Icon(Icons.smart_toy), label: 'Agent'),
-          NavigationDestination(icon: Icon(Icons.inbox), label: 'Inbox'),
-          NavigationDestination(icon: Icon(Icons.call), label: 'Calls'),
-          NavigationDestination(icon: Icon(Icons.calendar_month), label: 'Calendar'),
-          NavigationDestination(icon: Icon(Icons.flag), label: 'Goals'),
-          NavigationDestination(icon: Icon(Icons.settings), label: 'Settings'),
+        destinations: [
+          NavigationDestination(
+            icon: const Icon(Icons.smart_toy),
+            label: AppI18n.t('Agent', 'المساعد'),
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.inbox),
+            label: AppI18n.t('Inbox', 'الرسائل'),
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.call),
+            label: AppI18n.t('Calls', 'المكالمات'),
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.calendar_month),
+            label: AppI18n.t('Calendar', 'التقويم'),
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.flag),
+            label: AppI18n.t('Goals', 'الأهداف'),
+          ),
+          NavigationDestination(
+            icon: const Icon(Icons.settings),
+            label: AppI18n.t('Settings', 'الإعدادات'),
+          ),
         ],
       ),
     );

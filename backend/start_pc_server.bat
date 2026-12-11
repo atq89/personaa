@@ -40,11 +40,16 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 set "VENV_PY=.venv\Scripts\python.exe"
-"%VENV_PY%" -c "import kokoro, soundfile" >nul 2>&1
+"%VENV_PY%" -c "import kokoro, soundfile, piper" >nul 2>&1
 if errorlevel 1 (
-    echo Installing Kokoro neural voice dependencies in Python 3.11...
+    echo Installing Kokoro ^(EN^) and Piper ^(AR^) local voice dependencies in Python 3.11...
     "%VENV_PY%" -m pip install --upgrade pip
     "%VENV_PY%" -m pip install -r pc_requirements.txt
+)
+
+if not exist "data\voices\ar_JO-kareem-medium.onnx" (
+    echo Downloading local Arabic Piper voice ^(first time only^)...
+    "%VENV_PY%" -c "import pc_server; pc_server._ensure_piper_arabic()"
 )
 
 REM 3. Ensure Ollama is installed and running

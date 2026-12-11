@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 import 'package:url_launcher/url_launcher.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 import '../services/device_bridge.dart';
 import '../widgets/personaa_logo.dart';
 
@@ -108,6 +109,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         'sleep_end': _sleepEndCtrl.text.trim(),
         'auto_answer_calls': _autoAnswer ? 1 : 0,
         'assistant_style': _assistantStyle,
+        'language': AppI18n.lang.value,
         'setup_completed': 1,
       };
       if (_geminiCtrl.text.trim().isNotEmpty) {
@@ -147,7 +149,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         actions: [
           TextButton(
             onPressed: widget.onFinished,
-            child: const Text('Skip'),
+            child: Text(AppI18n.t('Skip', 'تخطي')),
           ),
         ],
       ),
@@ -165,22 +167,43 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
         },
         steps: [
           Step(
-            title: const Text('Privacy, Permissions & Profile'),
+            title: Text(AppI18n.t('Language, Privacy & Profile', 'اللغة والخصوصية والملف الشخصي')),
             isActive: _step >= 0,
             content: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                DropdownButtonFormField<String>(
+                  initialValue: AppI18n.lang.value,
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Interface Language / لغة الواجهة', 'لغة الواجهة / Interface Language'),
+                    border: const OutlineInputBorder(),
+                  ),
+                  items: const [
+                    DropdownMenuItem(value: 'en', child: Text('English')),
+                    DropdownMenuItem(value: 'ar', child: Text('العربية (Arabic)')),
+                  ],
+                  onChanged: (v) async {
+                    await AppI18n.setLanguage(v ?? 'en');
+                    if (mounted) setState(() {});
+                  },
+                ),
+                const SizedBox(height: 10),
                 Card(
                   color: Theme.of(context).colorScheme.surfaceContainerHighest,
-                  child: const Padding(
-                    padding: EdgeInsets.all(10),
+                  child: Padding(
+                    padding: const EdgeInsets.all(10),
                     child: Text(
-                      'Privacy Disclosure: Personaa uses Contacts, Calendar, Phone, '
-                      'Location, Notifications, and Nearby Devices solely to identify callers, '
-                      'schedule appointments outside sleeping hours, find nearby tracks/places, '
-                      'and summarize messages. All records are AES-256-GCM encrypted on your '
-                      'device, and personal identifiers are masked before AI requests.',
-                      style: TextStyle(fontSize: 12),
+                      AppI18n.t(
+                        'Privacy Disclosure: Personaa uses Contacts, Calendar, Phone, '
+                        'Location, Notifications, and Nearby Devices solely to identify callers, '
+                        'schedule appointments outside sleeping hours, find nearby tracks/places, '
+                        'and summarize messages. All records are AES-256-GCM encrypted on your '
+                        'device, and personal identifiers are masked before AI requests.',
+                        'إشعار الخصوصية: يستخدم تطبيق بيرسونا جهات الاتصال والتقويم والهاتف والموقع '
+                        'والإشعارات فقط لتنظيم مواعيدك وتلخيص رسائلك. جميع البيانات مشفرة محلياً '
+                        '(AES-256-GCM) ويتم إخفاء البيانات الحساسة قبل إرسالها للذكاء الاصطناعي.',
+                      ),
+                      style: const TextStyle(fontSize: 12),
                     ),
                   ),
                 ),
@@ -203,34 +226,34 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 const SizedBox(height: 6),
                 OutlinedButton(
                   onPressed: _checkAndPromptPermissions,
-                  child: const Text('Grant Missing Permissions'),
+                  child: Text(AppI18n.t('Grant Missing Permissions', 'منح الأذونات الناقصة')),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _nameCtrl,
-                  decoration: const InputDecoration(labelText: 'Your Name'),
+                  decoration: InputDecoration(labelText: AppI18n.t('Your Name', 'الاسم')),
                 ),
                 TextField(
                   controller: _emailCtrl,
-                  decoration: const InputDecoration(labelText: 'Your Email Address'),
+                  decoration: InputDecoration(labelText: AppI18n.t('Your Email Address', 'البريد الإلكتروني')),
                 ),
                 TextField(
                   controller: _phoneCtrl,
-                  decoration: const InputDecoration(labelText: 'Your Phone Number'),
+                  decoration: InputDecoration(labelText: AppI18n.t('Your Phone Number', 'رقم الجوال')),
                 ),
                 Row(
                   children: [
                     Expanded(
                       child: TextField(
                         controller: _cityCtrl,
-                        decoration: const InputDecoration(labelText: 'City'),
+                        decoration: InputDecoration(labelText: AppI18n.t('City', 'المدينة')),
                       ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: TextField(
                         controller: _countryCtrl,
-                        decoration: const InputDecoration(labelText: 'Country'),
+                        decoration: InputDecoration(labelText: AppI18n.t('Country', 'الدولة')),
                       ),
                     ),
                   ],
@@ -238,15 +261,15 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 const SizedBox(height: 12),
                 DropdownButtonFormField<String>(
                   initialValue: _assistantStyle,
-                  decoration: const InputDecoration(
-                    labelText: 'Assistant Style',
-                    border: OutlineInputBorder(),
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Assistant Style', 'أسلوب المساعد'),
+                    border: const OutlineInputBorder(),
                   ),
-                  items: const [
-                    DropdownMenuItem(value: 'mate', child: Text('Friendly Mate')),
-                    DropdownMenuItem(value: 'coach', child: Text('Strict Coach')),
-                    DropdownMenuItem(value: 'executive', child: Text('Executive Secretary')),
-                    DropdownMenuItem(value: 'calm', child: Text('Calm Mentor')),
+                  items: [
+                    DropdownMenuItem(value: 'mate', child: Text(AppI18n.t('Friendly Mate', 'صديق ودود'))),
+                    DropdownMenuItem(value: 'coach', child: Text(AppI18n.t('Strict Coach', 'مدرب صارم'))),
+                    DropdownMenuItem(value: 'executive', child: Text(AppI18n.t('Executive Secretary', 'سكرتير تنفيذي'))),
+                    DropdownMenuItem(value: 'calm', child: Text(AppI18n.t('Calm Mentor', 'مرشد هادئ'))),
                   ],
                   onChanged: (v) => setState(() => _assistantStyle = v ?? 'mate'),
                 ),
@@ -254,29 +277,34 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
           ),
           Step(
-            title: const Text('Free AI Model (Gemini API Key)'),
+            title: Text(AppI18n.t('Free AI Model (Gemini API Key)', 'الذكاء الاصطناعي (مفتاح Gemini)')),
             isActive: _step >= 1,
             content: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  '1. Tap below to open Google AI Studio and sign in.\n'
-                  '2. Click "Create API key" (free tier).\n'
-                  '3. Paste the key below:',
+                Text(
+                  AppI18n.t(
+                    '1. Tap below to open Google AI Studio and sign in.\n'
+                    '2. Click "Create API key" (free tier).\n'
+                    '3. Paste the key below:',
+                    '1. اضغط أدناه لفتح Google AI Studio.\n'
+                    '2. اضغط إنشاء مفتاح API مجاني.\n'
+                    '3. الصق المفتاح هنا (أو تخطَّ إذا تستخدم خادم PC المحلي):',
+                  ),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
                   onPressed: () => _openUrl('https://aistudio.google.com/app/apikey'),
                   icon: const Icon(Icons.open_in_new, size: 18),
-                  label: const Text('Get Free Gemini API Key'),
+                  label: Text(AppI18n.t('Get Free Gemini API Key', 'احصل على مفتاح Gemini مجاني')),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _geminiCtrl,
                   obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'Gemini API Key',
-                    border: OutlineInputBorder(),
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Gemini API Key', 'مفتاح Gemini API'),
+                    border: const OutlineInputBorder(),
                   ),
                 ),
                 const SizedBox(height: 8),
@@ -284,7 +312,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   children: [
                     OutlinedButton(
                       onPressed: _testGemini,
-                      child: const Text('Test Key'),
+                      child: Text(AppI18n.t('Test Key', 'اختبار المفتاح')),
                     ),
                     const SizedBox(width: 12),
                     if (_geminiTestMsg != null)
@@ -295,33 +323,37 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
           ),
           Step(
-            title: const Text('Private PC Server & Calls (Optional)'),
+            title: Text(AppI18n.t('Private PC Server & Calls (Optional)', 'خادم الكمبيوتر المحلي والمكالمات (اختياري)')),
             isActive: _step >= 2,
             content: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                const Text(
-                  'Leave blank to run standalone on your phone, OR enter your '
-                  'PC Server URL (running Ollama + Kokoro) to use your own local AI privately from anywhere.',
+                Text(
+                  AppI18n.t(
+                    'Leave blank to run standalone on your phone, OR enter your '
+                    'PC Server URL (running Ollama + Kokoro) to use your own local AI privately from anywhere.',
+                    'اتركه فارغاً للعمل على الهاتف مباشرة، أو أدخل رابط خادم الكمبيوتر '
+                    '(Ollama + Kokoro + Piper) للعمل بخصوصية من أي مكان.',
+                  ),
                 ),
                 const SizedBox(height: 8),
                 OutlinedButton.icon(
                   onPressed: () => _openUrl('https://www.twilio.com/try-twilio'),
                   icon: const Icon(Icons.open_in_new, size: 18),
-                  label: const Text('Create Twilio Account'),
+                  label: Text(AppI18n.t('Create Twilio Account', 'إنشاء حساب Twilio')),
                 ),
                 const SizedBox(height: 8),
                 TextField(
                   controller: _backendCtrl,
-                  decoration: const InputDecoration(
-                    labelText: 'Private PC Server URL (Ollama + Kokoro, blank = Standalone)',
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Private PC Server URL (Ollama + Kokoro, blank = Standalone)', 'رابط خادم الكمبيوتر (اتركه فارغاً للتشغيل المستقل)'),
                   ),
                 ),
                 TextField(
                   controller: _tokenCtrl,
                   obscureText: true,
-                  decoration: const InputDecoration(
-                    labelText: 'PC Server API Token (X-PA-Token)',
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('PC Server API Token (X-PA-Token)', 'رمز أمان خادم الكمبيوتر (X-PA-Token)'),
                   ),
                 ),
                 const SizedBox(height: 6),
@@ -329,7 +361,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                   children: [
                     OutlinedButton(
                       onPressed: _testServer,
-                      child: const Text('Test Server'),
+                      child: Text(AppI18n.t('Test Server', 'اختبار الخادم')),
                     ),
                     const SizedBox(width: 10),
                     if (_serverTestMsg != null)
@@ -355,7 +387,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
             ),
           ),
           Step(
-            title: const Text('Sleep Hours & Permissions'),
+            title: Text(AppI18n.t('Sleep Hours & Permissions', 'ساعات النوم والأذونات')),
             isActive: _step >= 3,
             content: Column(
               children: [
@@ -364,14 +396,14 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                     Expanded(
                       child: TextField(
                         controller: _sleepStartCtrl,
-                        decoration: const InputDecoration(labelText: 'Sleep Start (HH:MM)'),
+                        decoration: InputDecoration(labelText: AppI18n.t('Sleep Start (HH:MM)', 'بداية النوم (HH:MM)')),
                       ),
                     ),
                     const SizedBox(width: 12),
                     Expanded(
                       child: TextField(
                         controller: _sleepEndCtrl,
-                        decoration: const InputDecoration(labelText: 'Sleep End (HH:MM)'),
+                        decoration: InputDecoration(labelText: AppI18n.t('Sleep End (HH:MM)', 'نهاية النوم (HH:MM)')),
                       ),
                     ),
                   ],
@@ -379,7 +411,7 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 SwitchListTile(
                   value: _autoAnswer,
                   onChanged: (v) => setState(() => _autoAnswer = v),
-                  title: const Text('Auto-Answer Forwarded Calls'),
+                  title: Text(AppI18n.t('Auto-Answer Forwarded Calls', 'الرد التلقائي على المكالمات')),
                 ),
                 OutlinedButton(
                   onPressed: () async {
@@ -387,11 +419,13 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                     if (!context.mounted) return;
                     ScaffoldMessenger.of(context).showSnackBar(
                       SnackBar(
-                        content: Text(ok ? 'Permissions granted' : 'Some permissions denied'),
+                        content: Text(ok
+                            ? AppI18n.t('Permissions granted', 'تم منح الأذونات')
+                            : AppI18n.t('Some permissions denied', 'بعض الأذونات غير ممنوحة')),
                       ),
                     );
                   },
-                  child: const Text('Grant Contacts, Calendar & Phone Access'),
+                  child: Text(AppI18n.t('Grant Contacts, Calendar & Phone Access', 'منح أذونات جهات الاتصال والتقويم والهاتف')),
                 ),
                 if (_saving) const LinearProgressIndicator(),
               ],

@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
@@ -64,6 +65,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _loading = true;
   String _openAiVoice = 'nova';
   String _kokoroVoice = 'af_heart';
+  String _speechLang = '';
   String _assistantStyle = 'mate';
   List<Map<String, String>> _kokoroVoices = [];
 
@@ -82,6 +84,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final voiceOn = await VoiceService.isEnabled();
       final openAiVoice = await VoiceService.getOpenAiVoice();
       final voicePhrase = await VoiceAssistant.getPassphrase();
+      final speechLang = (prefs.getString('speech_lang') ?? '').trim();
       bool notifOk = false;
       try {
         const ch = MethodChannel('personal_assistant/notifications');
@@ -107,6 +110,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _confidentialCtrl.text = p.confidentialTerms;
         _voiceEnabled = voiceOn;
         _voicePhraseCtrl.text = voicePhrase;
+        _speechLang = speechLang;
         _notifAccessEnabled = notifOk;
         _openAiVoice = openAiVoice;
         _assistantStyle = p.assistantStyle;
@@ -147,6 +151,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       'pii_masking_enabled': _piiMaskingEnabled ? 1 : 0,
       'confidential_terms': _confidentialCtrl.text.trim(),
       'assistant_style': _assistantStyle,
+      'language': AppI18n.lang.value,
       'kokoro_voice': _kokoroVoice,
       'home_assistant_url': _haUrlCtrl.text.trim(),
       'email_username': _emailUserCtrl.text.trim(),
@@ -182,6 +187,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('kokoro_voice', _kokoroVoice);
+      await prefs.setString('speech_lang', _speechLang);
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await VoiceAssistant.setPassphrase(_voicePhraseCtrl.text);
@@ -350,35 +356,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
             );
           },
           icon: const Icon(Icons.auto_fix_high),
-          label: const Text('Run Guided Setup Wizard'),
+          label: Text(AppI18n.t('Run Guided Setup Wizard', 'تشغيل معالج الإعداد')),
+        ),
+        const SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          initialValue: AppI18n.lang.value,
+          decoration: InputDecoration(
+            labelText: AppI18n.t('App Language / لغة التطبيق', 'لغة التطبيق / App Language'),
+            border: const OutlineInputBorder(),
+          ),
+          items: const [
+            DropdownMenuItem(value: 'en', child: Text('English')),
+            DropdownMenuItem(value: 'ar', child: Text('العربية (Arabic)')),
+          ],
+          onChanged: (v) async {
+            await AppI18n.setLanguage(v ?? 'en');
+            if (mounted) setState(() {});
+          },
         ),
         const Divider(height: 24),
-        TextField(controller: _nameCtrl, decoration: const InputDecoration(labelText: 'Your Name')),
-        TextField(controller: _emailCtrl, decoration: const InputDecoration(labelText: 'Email Address')),
-        TextField(controller: _phoneCtrl, decoration: const InputDecoration(labelText: 'Phone Number')),
-        const SizedBox(height: 8),
-        TextField(
-          controller: _voicePhraseCtrl,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Voice Security Passphrase (optional)',
-            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
-          ),
-        ),
+        TextField(controller: _nameCtrl, decoration: InputDecoration(labelText: AppI18n.t('Your Name', 'الاسم'))),
+        TextField(controller: _emailCtrl, decoration: InputDecoration(labelText: AppI18n.t('Email Address', 'البريد الإلكتروني'))),
+        TextField(controller: _phoneCtrl, decoration: InputDecoration(labelText: AppI18n.t('Phone Number', 'رقم الجوال'))),
         const SizedBox(height: 12),
         Row(
           children: [
             Expanded(
               child: TextField(
                 controller: _sleepStartCtrl,
-                decoration: const InputDecoration(labelText: 'Sleep Start (HH:MM)'),
+                decoration: InputDecoration(labelText: AppI18n.t('Sleep Start (HH:MM)', 'بداية النوم (HH:MM)')),
               ),
             ),
             const SizedBox(width: 12),
             Expanded(
               child: TextField(
                 controller: _sleepEndCtrl,
-                decoration: const InputDecoration(labelText: 'Sleep End (HH:MM)'),
+                decoration: InputDecoration(labelText: AppI18n.t('Sleep End (HH:MM)', 'نهاية النوم (HH:MM)')),
               ),
             ),
           ],
@@ -386,46 +399,46 @@ class _SettingsScreenState extends State<SettingsScreen> {
         SwitchListTile(
           value: _autoAnswer,
           onChanged: (v) => setState(() => _autoAnswer = v),
-          title: const Text('Auto-Answer Calls'),
-          subtitle: const Text('Android: Local Call Screening (free) • iOS: Twilio'),
+          title: Text(AppI18n.t('Auto-Answer Calls', 'الرد التلقائي على المكالمات')),
+          subtitle: Text(AppI18n.t('Android: Local Call Screening (free) • iOS: Twilio', 'أندرويد: فحص المكالمات محلياً مجاناً')),
         ),
         SwitchListTile(
           value: _autoReplyEmails,
           onChanged: (v) => setState(() => _autoReplyEmails = v),
-          title: const Text('Auto-Respond to Emails'),
-          subtitle: const Text('Off = Pop-up approval prompt before sending'),
+          title: Text(AppI18n.t('Auto-Respond to Emails', 'الرد التلقائي على البريد')),
+          subtitle: Text(AppI18n.t('Off = Pop-up approval prompt before sending', 'إيقاف = تأكيد قبل الإرسال')),
         ),
         SwitchListTile(
           value: _autoReplyMessages,
           onChanged: (v) => setState(() => _autoReplyMessages = v),
-          title: const Text('Auto-Respond to Messages'),
-          subtitle: const Text('Off = Pop-up approval prompt before sending'),
+          title: Text(AppI18n.t('Auto-Respond to Messages', 'الرد التلقائي على الرسائل')),
+          subtitle: Text(AppI18n.t('Off = Pop-up approval prompt before sending', 'إيقاف = تأكيد قبل الإرسال')),
         ),
         SwitchListTile(
           value: _appLockEnabled,
           onChanged: (v) => setState(() => _appLockEnabled = v),
-          title: const Text('Biometric / PIN App Lock'),
-          subtitle: const Text('Locks UI while background sync stays active'),
+          title: Text(AppI18n.t('Biometric / PIN App Lock', 'قفل التطبيق بالبصمة / الرمز')),
+          subtitle: Text(AppI18n.t('Locks UI while background sync stays active', 'يقفل الواجهة مع استمرار المزامنة في الخلفية')),
         ),
         SwitchListTile(
           value: _piiMaskingEnabled,
           onChanged: (v) => setState(() => _piiMaskingEnabled = v),
-          title: const Text('Mask Personal & Business Info Before AI'),
-          subtitle: const Text('Redacts emails, phones, IBAN, CR, VAT, IDs, company & personal names'),
+          title: Text(AppI18n.t('Mask Personal & Business Info Before AI', 'إخفاء البيانات الشخصية والتجارية قبل الذكاء الاصطناعي')),
+          subtitle: Text(AppI18n.t('Redacts emails, phones, IBAN, CR, VAT, IDs, company & personal names', 'يخفي البريد، الجوال، الآيبان، السجل، الضريبة، الهوية، وأسماء الشركات والأشخاص')),
         ),
         TextField(
           controller: _confidentialCtrl,
-          decoration: const InputDecoration(
-            labelText: 'Extra Company / Confidential Words to Mask (comma-separated)',
-            hintText: 'e.g. Acme Trading, Project Falcon, Client X',
+          decoration: InputDecoration(
+            labelText: AppI18n.t('Extra Company / Confidential Words to Mask (comma-separated)', 'أسماء شركات أو كلمات سرية إضافية للإخفاء (بفواصل)'),
+            hintText: 'e.g. Acme Trading, Project Falcon',
           ),
         ),
         const SizedBox(height: 8),
         SwitchListTile(
           value: _voiceEnabled,
           onChanged: (v) => setState(() => _voiceEnabled = v),
-          title: const Text('Speak Replies Aloud (Voice)'),
-          subtitle: const Text('Uses ChatGPT neural voice if OpenAI key is set, else device TTS'),
+          title: Text(AppI18n.t('Speak Replies Aloud (Voice)', 'نطق الردود بالصوت')),
+          subtitle: Text(AppI18n.t('Uses PC Kokoro/Piper, ChatGPT voice, or device TTS', 'يستخدم أصوات الخادم المحلي أو ChatGPT أو صوت الجهاز')),
         ),
         const SizedBox(height: 8),
         Row(
@@ -435,9 +448,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 initialValue: VoiceService.openAiVoices.contains(_openAiVoice)
                     ? _openAiVoice
                     : 'nova',
-                decoration: const InputDecoration(
-                  labelText: 'ChatGPT Voice (OpenAI TTS)',
-                  border: OutlineInputBorder(),
+                decoration: InputDecoration(
+                  labelText: AppI18n.t('ChatGPT Voice (OpenAI TTS)', 'صوت ChatGPT'),
+                  border: const OutlineInputBorder(),
                 ),
                 items: VoiceService.openAiVoices
                     .map((v) => DropdownMenuItem(value: v, child: Text(v)))
@@ -450,74 +463,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
               onPressed: () async {
                 await VoiceService.setOpenAiVoice(_openAiVoice);
                 await VoiceService.speak(
-                  'Hello! Personaa voice is ready.',
+                  AppI18n.t('Hello! Personaa voice is ready.', 'مرحباً! صوت بيرسونا جاهز.'),
                   vault: widget.api.local.vault,
                   force: true,
                 );
               },
               icon: const Icon(Icons.volume_up),
-              label: const Text('Test'),
+              label: Text(AppI18n.t('Test', 'تجربة')),
             ),
           ],
         ),
         const SizedBox(height: 8),
-        TextField(
-          controller: _voicePhraseCtrl,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Voice Security Passphrase (optional)',
-            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+        DropdownButtonFormField<String>(
+          initialValue: const ['', 'ar-SA', 'en-US'].contains(_speechLang)
+              ? _speechLang
+              : '',
+          decoration: InputDecoration(
+            labelText: AppI18n.t('Voice Command Listening Language (Mic)', 'لغة الاستماع للأوامر الصوتية (الميكروفون)'),
+            border: const OutlineInputBorder(),
           ),
+          items: [
+            DropdownMenuItem(value: '', child: Text(AppI18n.t('Auto (Phone Default)', 'تلقائي (لغة الجهاز)'))),
+            const DropdownMenuItem(value: 'ar-SA', child: Text('العربية (السعودية)')),
+            const DropdownMenuItem(value: 'en-US', child: Text('English (US)')),
+          ],
+          onChanged: (v) => setState(() => _speechLang = v ?? ''),
         ),
-        const SizedBox(height: 12),
-        TextField(controller: _cityCtrl, decoration: const InputDecoration(labelText: 'City (Weather & Prayer)')),
-        TextField(controller: _countryCtrl, decoration: const InputDecoration(labelText: 'Country')),
         const SizedBox(height: 8),
         TextField(
           controller: _voicePhraseCtrl,
           obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Voice Security Passphrase (optional)',
-            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+          decoration: InputDecoration(
+            labelText: AppI18n.t('Voice Security Passphrase (optional)', 'كلمة أمان الأوامر الصوتية (اختياري)'),
+            helperText: AppI18n.t(
+              'Protects sensitive voice commands (Android speech popup does not check voice tone)',
+              'تحمي الأوامر الحساسة بكلمة سرية',
+            ),
           ),
         ),
+        const SizedBox(height: 12),
+        TextField(controller: _cityCtrl, decoration: InputDecoration(labelText: AppI18n.t('City (Weather & Prayer)', 'المدينة (الطقس والصلاة)'))),
+        TextField(controller: _countryCtrl, decoration: InputDecoration(labelText: AppI18n.t('Country', 'الدولة'))),
         const SizedBox(height: 12),
         DropdownButtonFormField<String>(
           initialValue: _assistantStyle,
-          decoration: const InputDecoration(
-            labelText: 'Assistant Style / Personality',
-            border: OutlineInputBorder(),
+          decoration: InputDecoration(
+            labelText: AppI18n.t('Assistant Style / Personality', 'شخصية وأسلوب المساعد'),
+            border: const OutlineInputBorder(),
           ),
-          items: const [
-            DropdownMenuItem(value: 'mate', child: Text('Friendly Mate (Warm Buddy)')),
-            DropdownMenuItem(value: 'coach', child: Text('Strict Coach (Accountability)')),
-            DropdownMenuItem(value: 'executive', child: Text('Executive Secretary (Formal)')),
-            DropdownMenuItem(value: 'calm', child: Text('Calm Mentor (Mindful)')),
+          items: [
+            DropdownMenuItem(value: 'mate', child: Text(AppI18n.t('Friendly Mate (Warm Buddy)', 'صديق ودود'))),
+            DropdownMenuItem(value: 'coach', child: Text(AppI18n.t('Strict Coach (Accountability)', 'مدرب صارم'))),
+            DropdownMenuItem(value: 'executive', child: Text(AppI18n.t('Executive Secretary (Formal)', 'سكرتير تنفيذي رسمي'))),
+            DropdownMenuItem(value: 'calm', child: Text(AppI18n.t('Calm Mentor (Mindful)', 'مرشد هادئ'))),
           ],
           onChanged: (v) => setState(() => _assistantStyle = v ?? 'mate'),
-        ),
-        const SizedBox(height: 8),
-        TextField(
-          controller: _voicePhraseCtrl,
-          obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'Voice Security Passphrase (optional)',
-            helperText: 'Protects sensitive voice commands (Android speech popup does not check voice tone)',
-          ),
         ),
         const SizedBox(height: 12),
         TextField(
           controller: _backendCtrl,
-          decoration: const InputDecoration(
-            labelText: 'PC Server / Cloud URL (blank = Standalone)',
+          decoration: InputDecoration(
+            labelText: AppI18n.t('PC Server / Cloud URL (blank = Standalone)', 'رابط خادم الكمبيوتر (اتركه فارغاً للتشغيل المستقل)'),
             hintText: 'e.g. https://personaa.yourdomain.com',
           ),
         ),
         TextField(
           controller: _tokenCtrl,
           obscureText: true,
-          decoration: const InputDecoration(
-            labelText: 'PC Server API Token (X-PA-Token, optional)',
+          decoration: InputDecoration(
+            labelText: AppI18n.t('PC Server API Token (X-PA-Token, optional)', 'رمز أمان خادم الكمبيوتر (X-PA-Token)'),
           ),
         ),
         const SizedBox(height: 6),
@@ -534,7 +548,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
             );
           },
           icon: const Icon(Icons.cloud_done),
-          label: const Text('Test PC Server Connection'),
+          label: Text(AppI18n.t('Test PC Server Connection', 'اختبار الاتصال بخادم الكمبيوتر')),
         ),
         if (_kokoroVoices.isNotEmpty) ...[
           const SizedBox(height: 12),
@@ -603,23 +617,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
           ),
         ),
         const Divider(height: 24),
-        const Text(
-          'Email Sync & Direct Send (Gmail / Outlook / Work IMAP)',
-          style: TextStyle(fontWeight: FontWeight.bold),
+        Text(
+          AppI18n.t(
+            'Email Sync & Direct Send (Gmail / Outlook / Work IMAP)',
+            'مزامنة وإرسال البريد (Gmail / Outlook / IMAP)',
+          ),
+          style: const TextStyle(fontWeight: FontWeight.bold),
         ),
         const SizedBox(height: 6),
         Wrap(
           spacing: 8,
           children: [
             ActionChip(
-              label: const Text('Gmail Preset'),
+              label: Text(AppI18n.t('Gmail Preset', 'إعداد Gmail')),
               onPressed: () => setState(() {
                 _emailImapCtrl.text = 'imap.gmail.com';
                 _emailSmtpCtrl.text = 'smtp.gmail.com';
               }),
             ),
             ActionChip(
-              label: const Text('Outlook / O365 Preset'),
+              label: Text(AppI18n.t('Outlook / O365 Preset', 'إعداد Outlook')),
               onPressed: () => setState(() {
                 _emailImapCtrl.text = 'outlook.office365.com';
                 _emailSmtpCtrl.text = 'smtp.office365.com';
@@ -627,12 +644,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             if (widget.sync != null)
               ActionChip(
-                label: const Text('Connect Google / Gmail (OAuth)'),
+                label: Text(AppI18n.t('Connect Google / Gmail (OAuth)', 'ربط Google / Gmail')),
                 onPressed: () async {
                   final err = await widget.sync!.connectGmail();
                   if (!context.mounted) return;
                   ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(content: Text(err ?? 'Gmail connected & synced!')),
+                    SnackBar(content: Text(err ?? AppI18n.t('Gmail connected & synced!', 'تم ربط ومزامنة Gmail!'))),
                   );
                 },
               ),
@@ -642,8 +659,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           controller: _emailUserCtrl,
           decoration: InputDecoration(
             labelText: _emailSet
-                ? 'Email Account (configured: ${_emailUserCtrl.text})'
-                : 'Email Address (for IMAP/SMTP)',
+                ? '${AppI18n.t('Email Account', 'البريد الإلكتروني')} (${_emailUserCtrl.text})'
+                : AppI18n.t('Email Address (for IMAP/SMTP)', 'البريد الإلكتروني (IMAP/SMTP)'),
           ),
         ),
         TextField(
@@ -651,8 +668,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
           obscureText: true,
           decoration: InputDecoration(
             labelText: _emailSet
-                ? 'Email App Password (leave blank to keep)'
-                : 'Email App Password',
+                ? AppI18n.t('Email App Password (leave blank to keep)', 'كلمة مرور التطبيقات (اتركها فارغة للحفظ)')
+                : AppI18n.t('Email App Password', 'كلمة مرور التطبيقات (App Password)'),
           ),
         ),
         Row(
@@ -660,14 +677,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             Expanded(
               child: TextField(
                 controller: _emailImapCtrl,
-                decoration: const InputDecoration(labelText: 'IMAP Host'),
+                decoration: InputDecoration(labelText: AppI18n.t('IMAP Host', 'خادم IMAP')),
               ),
             ),
             const SizedBox(width: 8),
             Expanded(
               child: TextField(
                 controller: _emailSmtpCtrl,
-                decoration: const InputDecoration(labelText: 'SMTP Host'),
+                decoration: InputDecoration(labelText: AppI18n.t('SMTP Host', 'خادم SMTP')),
               ),
             ),
           ],
@@ -683,10 +700,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
             );
           },
           icon: const Icon(Icons.mark_email_read),
-          label: const Text('Save & Sync All Unread Emails Now'),
+          label: Text(AppI18n.t('Save & Sync All Unread Emails Now', 'حفظ ومزامنة كل الرسائل غير المقروءة')),
         ),
         const SizedBox(height: 16),
-        FilledButton(onPressed: _save, child: const Text('Save Settings')),
+        FilledButton(onPressed: _save, child: Text(AppI18n.t('Save Settings', 'حفظ الإعدادات'))),
         const SizedBox(height: 8),
         OutlinedButton(
           onPressed: () async {
@@ -694,11 +711,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
             if (!context.mounted) return;
             ScaffoldMessenger.of(context).showSnackBar(
               SnackBar(
-                content: Text(ok ? 'Permissions granted' : 'Some permissions denied'),
+                content: Text(ok
+                    ? AppI18n.t('Permissions granted', 'تم منح الأذونات')
+                    : AppI18n.t('Some permissions denied', 'بعض الأذونات غير ممنوحة')),
               ),
             );
           },
-          child: const Text('Grant Contacts, Calendar, Phone & SMS Permissions'),
+          child: Text(AppI18n.t('Grant Contacts, Calendar & Phone Permissions', 'منح أذونات جهات الاتصال والتقويم والهاتف')),
         ),
         const SizedBox(height: 8),
         OutlinedButton(
@@ -708,7 +727,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               await ch.invokeMethod('openAppDetailsSettings');
             } catch (_) {}
           },
-          child: const Text('1. App Info -> Allow Restricted Settings (if blocked)'),
+          child: Text(AppI18n.t('1. App Info -> Allow Restricted Settings (if blocked)', '١. معلومات التطبيق -> السماح بالإعدادات المقيدة')),
         ),
         const SizedBox(height: 8),
         OutlinedButton(
@@ -726,26 +745,26 @@ class _SettingsScreenState extends State<SettingsScreen> {
             }
           },
           child: Text(
-            '2. Enable WhatsApp / SMS / Email Reader (${_notifAccessEnabled ? 'ON' : 'OFF'})',
+            '${AppI18n.t('2. Enable WhatsApp / SMS / Email Reader', '٢. تفعيل قارئ واتساب والبريد والإشعارات')} (${_notifAccessEnabled ? 'ON' : 'OFF'})',
           ),
         ),
         const Divider(height: 24),
         OutlinedButton.icon(
           onPressed: _showLifestyleMemory,
           icon: const Icon(Icons.psychology),
-          label: const Text('View Learned Lifestyle Memory'),
+          label: Text(AppI18n.t('View Learned Lifestyle Memory', 'عرض ذاكرة نمط الحياة المتعلمة')),
         ),
         const SizedBox(height: 8),
         OutlinedButton.icon(
           onPressed: _exportBackup,
           icon: const Icon(Icons.cloud_upload),
-          label: const Text('Export Encrypted Backup (Google Drive / iCloud)'),
+          label: Text(AppI18n.t('Export Encrypted Backup (Google Drive / iCloud)', 'تصدير نسخة احتياطية مشفرة')),
         ),
         const SizedBox(height: 8),
         OutlinedButton.icon(
           onPressed: _restoreBackup,
           icon: const Icon(Icons.cloud_download),
-          label: const Text('Restore Encrypted Backup'),
+          label: Text(AppI18n.t('Restore Encrypted Backup', 'استعادة نسخة احتياطية مشفرة')),
         ),
       ],
     );

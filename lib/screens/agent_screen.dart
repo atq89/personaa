@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
@@ -36,17 +37,29 @@ class _AgentScreenState extends State<AgentScreen> {
     super.dispose();
   }
 
-  static const _quickPrompts = [
-    'Set a new goal',
-    'Daily briefing',
-    'Summarize critical & action needed messages',
-    'Summarize all my calls',
-    'What appointments do I have today?',
-    'Open WhatsApp',
-    'Walking & running tracks near me',
-    'What is the weather today?',
-    'What are today\'s prayer times?',
-  ];
+  static List<String> _quickPrompts() => AppI18n.isAr
+      ? const [
+          'أضف هدف جديد',
+          'الملخص اليومي',
+          'لخص الرسائل الحرجة والتي تحتاج إجراء',
+          'لخص جميع المكالمات',
+          'ما هي مواعيدي اليوم؟',
+          'افتح واتساب',
+          'مضامير مشي قريبة مني',
+          'ما حالة الطقس اليوم؟',
+          'ما هي أوقات الصلاة اليوم؟',
+        ]
+      : const [
+          'Set a new goal',
+          'Daily briefing',
+          'Summarize critical & action needed messages',
+          'Summarize all my calls',
+          'What appointments do I have today?',
+          'Open WhatsApp',
+          'Walking & running tracks near me',
+          'What is the weather today?',
+          'What are today\'s prayer times?',
+        ];
 
   Future<String?> _tryLocalDeviceCommand(String trimmed) {
     return VoiceAssistant.tryHandleCommand(
@@ -183,12 +196,12 @@ class _AgentScreenState extends State<AgentScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
             itemCount: _goalSession != null
                 ? _goalSession!.quickOptions.length
-                : _quickPrompts.length,
+                : _quickPrompts().length,
             separatorBuilder: (_, _) => const SizedBox(width: 8),
             itemBuilder: (ctx, i) {
               final label = _goalSession != null
                   ? _goalSession!.quickOptions[i]
-                  : _quickPrompts[i];
+                  : _quickPrompts()[i];
               return ActionChip(
                 label: Text(label),
                 onPressed: () => _send(label),
@@ -230,9 +243,9 @@ class _AgentScreenState extends State<AgentScreen> {
               Expanded(
                 child: TextField(
                   controller: _controller,
-                  decoration: const InputDecoration(
-                    hintText: 'Ask your assistant...',
-                    border: OutlineInputBorder(),
+                  decoration: InputDecoration(
+                    hintText: AppI18n.t('Ask your assistant...', 'اسأل مساعدك الشخصي...'),
+                    border: const OutlineInputBorder(),
                   ),
                   onSubmitted: _send,
                 ),

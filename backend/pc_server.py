@@ -32,6 +32,7 @@ from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
+import wave
 from xml.sax.saxutils import escape as xml_escape
 
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
@@ -55,6 +56,11 @@ KOKORO_VOICES = [
 ]
 
 _KOKORO_PIPELINE = None
+_PIPER_AR_VOICE = None
+ARABIC_VOICE_DIR = DATA_DIR / "voices"
+PIPER_AR_MODEL = ARABIC_VOICE_DIR / "ar_JO-kareem-medium.onnx"
+PIPER_AR_CONFIG = ARABIC_VOICE_DIR / "ar_JO-kareem-medium.onnx.json"
+PIPER_AR_BASE_URL = "https://huggingface.co/rhasspy/piper-voices/resolve/main/ar/ar_JO/kareem/medium"
 
 
 def _load_or_create_token() -> str:
@@ -230,34 +236,153 @@ def _extract_json(raw: str | None) -> dict[str, Any] | None:
     return None
 
 
-def synthesize_kokoro_wav(text: str, voice: str = "af_heart") -> bytes | None:
-    """Synthesizes WAV audio with local Kokoro (`pip install kokoro soundfile`)."""
-    global _KOKORO_PIPELINE
-    clean = text.strip()[:1200]
-    if not clean:
-        return None
+def _ensure_piper_arabic() -> Any | None:
+    """Loads (and downloads once if missing) the local Piper Arabic voice model."""
+    global _PIPER_AR_VOICE
+    if _PIPER_AR_VOICE is not None:
+        return _PIPER_AR_VOICE
     try:
-        import soundfile as sf  # type: ignore
-        from kokoro import KPipeline  # type: ignore
+        try:
+            from piper.voice import PiperVoice  # type: ignore
+        except ImportError:
+            from piper_tts import PiperVoice  # type: ignore
     except ImportError:
         return None
 
     try:
-        if _KOKORO_PIPELINE is None:
-            _KOKORO_PIPELINE = KPipeline(lang_code="a")
-        chunks = []
-        for _, _, audio in _KOKORO_PIPELINE(clean, voice=voice or "af_heart"):
-            chunks.append(audio)
-        if not chunks:
-            return None
-        import numpy as np  # type: ignore
-
-        merged = np.concatenate(chunks)
-        buf = io.BytesIO()
-        sf.write(buf, merged, 24000, format="WAV")
-        return buf.getvalue()
+        ARABIC_VOICE_DIR.mkdir(parents=True, exist_ok=True)
+        for target, url in (
+            (PIPER_AR_MODEL, f"{PIPER_AR_BASE_URL}/ar_JO-kareem-medium.onnx"),
+            (PIPER_AR_CONFIG, f"{PIPER_AR_BASE_URL}/ar_JO-kareem-medium.onnx.json"),
+        ):
+            if not target.exists() or target.stat().st_size < 100:
+                urllib.request.urlretrieve(url, str(target))
+        _PIPER_AR_VOICE = PiperVoice.load(str(PIPER_AR_MODEL))
+        return _PIPER_AR_VOICE
     except Exception:
         return None
+
+
+def _clean_tts_text(text: str) -> str:
+    cleaned = re.sub(r"https?://\S+", " ", text)
+    cleaned = re.sub(r"[*_`#~|•→←<>]+", " ", cleaned)
+    cleaned = cleaned.replace("->", ", ").replace("=>", ", ")
+    cleaned = re.sub(r"[^\u0600-\u06FFA-Za-z0-9\s.,!?'،؛:\-()\%&]", " ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()[:1200]
+
+
+def _split_tts_segments(text: str) -> list[tuple[str, str]]:
+    """Splits text into ordered ('ar'|'en', segment) chunks for dynamic voice switching."""
+    tokens = re.findall(r"[\u0600-\u06FF]+|[A-Za-z]+|[^\u0600-\u06FFA-Za-z]+", text)
+    segments: list[tuple[str, str]] = []
+    cur_lang = ""
+    cur_buf: list[str] = []
+
+    def flush() -> None:
+        nonlocal cur_buf, cur_lang
+        if not cur_buf:
+            return
+        chunk = "".join(cur_buf).strip()
+        if chunk and re.search(r"[\u0600-\u06FFA-Za-z0-9]", chunk):
+            segments.append((cur_lang or "en", chunk))
+        cur_buf = []
+
+    for tok in tokens:
+        if re.search(r"[\u0600-\u06FF]", tok):
+            if cur_lang and cur_lang != "ar":
+                flush()
+            cur_lang = "ar"
+            cur_buf.append(tok)
+        elif re.search(r"[A-Za-z]", tok):
+            if cur_lang and cur_lang != "en":
+                flush()
+            cur_lang = "en"
+            cur_buf.append(tok)
+        else:
+            if not cur_lang:
+                cur_lang = "en"
+            cur_buf.append(tok)
+    flush()
+    return segments
+
+
+def _synth_kokoro_segment(text: str, voice: str, np: Any) -> Any | None:
+    global _KOKORO_PIPELINE
+    try:
+        from kokoro import KPipeline  # type: ignore
+    except ImportError:
+        return None
+    try:
+        lang = "b" if (voice or "").startswith("b") else "a"
+        if _KOKORO_PIPELINE is None or getattr(_KOKORO_PIPELINE, "lang_code", "a") != lang:
+            _KOKORO_PIPELINE = KPipeline(lang_code=lang)
+        chunks = [audio for _, _, audio in _KOKORO_PIPELINE(text, voice=voice or "af_heart")]
+        return np.concatenate(chunks) if chunks else None
+    except Exception:
+        return None
+
+
+def _synth_piper_ar_segment(text: str, sf: Any, np: Any, target_sr: int = 24000) -> Any | None:
+    ar_voice = _ensure_piper_arabic()
+    if ar_voice is None:
+        return None
+    try:
+        raw_buf = io.BytesIO()
+        with wave.open(raw_buf, "wb") as wf:
+            if hasattr(ar_voice, "synthesize_wav"):
+                ar_voice.synthesize_wav(text, wf)
+            else:
+                ar_voice.synthesize(text, wf)
+        raw_buf.seek(0)
+        audio, sr = sf.read(raw_buf, dtype="float32")
+        if getattr(audio, "ndim", 1) > 1:
+            audio = audio.mean(axis=1)
+        if sr != target_sr and len(audio) > 1:
+            new_len = int(round(len(audio) * (target_sr / float(sr))))
+            audio = np.interp(
+                np.linspace(0, len(audio) - 1, new_len),
+                np.arange(len(audio)),
+                audio,
+            ).astype("float32")
+        return audio
+    except Exception:
+        return None
+
+
+def synthesize_kokoro_wav(text: str, voice: str = "af_heart") -> bytes | None:
+    """Dynamically synthesizes English via Kokoro and Arabic via Piper into one 24kHz WAV."""
+    clean = _clean_tts_text(text)
+    if not clean:
+        return None
+    try:
+        import numpy as np  # type: ignore
+        import soundfile as sf  # type: ignore
+    except ImportError:
+        return None
+
+    segments = _split_tts_segments(clean)
+    if not segments:
+        return None
+
+    pause = np.zeros(int(24000 * 0.12), dtype="float32")
+    out_parts = []
+    for lang, seg in segments:
+        part = (
+            _synth_piper_ar_segment(seg, sf, np, target_sr=24000)
+            if lang == "ar"
+            else _synth_kokoro_segment(seg, voice, np)
+        )
+        if part is not None and len(part) > 0:
+            if out_parts:
+                out_parts.append(pause)
+            out_parts.append(part)
+
+    if not out_parts:
+        return None
+    merged = np.concatenate(out_parts)
+    buf = io.BytesIO()
+    sf.write(buf, merged, 24000, format="WAV")
+    return buf.getvalue()
 
 
 def _norm_key(channel: str, sender: str, body: str) -> str:
@@ -746,6 +871,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 "ollama_model": _pick_ollama_model(),
                 "installed_models": installed,
                 "kokoro_available": importlib.util.find_spec("kokoro") is not None,
+                "piper_arabic_available": (importlib.util.find_spec("piper") is not None or importlib.util.find_spec("piper_tts") is not None),
             })
             return
 

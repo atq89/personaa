@@ -4,8 +4,10 @@ import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import '../models/assistant_models.dart';
 import '../services/api_client.dart';
+import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
+import '../services/voice_assistant.dart';
 
 class InboxScreen extends StatefulWidget {
   final ApiClient api;
@@ -107,13 +109,17 @@ class _InboxScreenState extends State<InboxScreen> {
         );
       }
     } else {
-      final err = await widget.device.launchEmailOrSms(
-        channel: msg.channel,
-        address: msg.senderAddress,
-        senderName: msg.senderName,
-        subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
-        body: ctrl.text,
-      );
+      final err = mounted
+          ? await VoiceAssistant.launchWithNumberFallback(
+              context,
+              device: widget.device,
+              channel: msg.channel,
+              address: msg.senderAddress,
+              senderName: msg.senderName,
+              subject: msg.subject.isEmpty ? 'Re: Message' : 'Re: ${msg.subject}',
+              body: ctrl.text,
+            )
+          : null;
       if (err != null && mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(err)));
       }
@@ -304,7 +310,7 @@ class _InboxScreenState extends State<InboxScreen> {
                                 padding: const EdgeInsets.only(right: 8),
                                 child: ActionChip(
                                   avatar: const Icon(Icons.sync, size: 16),
-                                  label: const Text('Sync All'),
+                                  label: Text(AppI18n.t('Sync All', 'مزامنة الكل')),
                                   onPressed: () async {
                                     await widget.sync?.syncNow();
                                     await _load();
@@ -315,16 +321,16 @@ class _InboxScreenState extends State<InboxScreen> {
                                 padding: const EdgeInsets.only(right: 8),
                                 child: ActionChip(
                                   avatar: const Icon(Icons.mic, size: 16),
-                                  label: const Text('Voice Note'),
+                                  label: Text(AppI18n.t('Voice Note', 'رسالة صوتية')),
                                   onPressed: _pickAndTranscribeVoiceNote,
                                 ),
                               ),
-                              for (final opt in const [
-                                ('all', 'All'),
-                                ('critical', 'Critical'),
-                                ('action_needed', 'Action Needed'),
-                                ('attention', 'Need Attention'),
-                                ('not_important', 'Not Important'),
+                              for (final opt in [
+                                ('all', AppI18n.t('All', 'الكل')),
+                                ('critical', AppI18n.t('Critical', 'حرج')),
+                                ('action_needed', AppI18n.t('Action Needed', 'يحتاج إجراء')),
+                                ('attention', AppI18n.t('Need Attention', 'يحتاج متابعة')),
+                                ('not_important', AppI18n.t('Not Important', 'غير مهم')),
                               ])
                                 Padding(
                                   padding: const EdgeInsets.only(right: 8),
@@ -376,12 +382,12 @@ class _InboxScreenState extends State<InboxScreen> {
                                                 ? const Color(0xFFFFF9C4)
                                                 : const Color(0xFFEEEEEE);
                                     final badgeLabel = m.priority == 'critical'
-                                        ? 'Critical'
+                                        ? AppI18n.t('Critical', 'حرج')
                                         : m.priority == 'action_needed'
-                                            ? 'Action Needed'
+                                            ? AppI18n.t('Action Needed', 'يحتاج إجراء')
                                             : m.priority == 'attention'
-                                                ? 'Attention'
-                                                : 'Not Important';
+                                                ? AppI18n.t('Attention', 'متابعة')
+                                                : AppI18n.t('Not Important', 'غير مهم');
                                     return Card(
                                       margin: const EdgeInsets.symmetric(
                                           horizontal: 12, vertical: 6),
@@ -466,8 +472,8 @@ class _InboxScreenState extends State<InboxScreen> {
                                                   MainAxisAlignment.end,
                                               children: [
                                                 Text(m.status == 'replied'
-                                                    ? 'Replied'
-                                                    : 'Pending'),
+                                                    ? AppI18n.t('Replied', 'تم الرد')
+                                                    : AppI18n.t('Pending', 'معلق')),
                                                 const Spacer(),
                                                 TextButton(
                                                   onPressed: () async {
@@ -491,10 +497,11 @@ class _InboxScreenState extends State<InboxScreen> {
                                                                 content: Text(
                                                                     'Email sent directly to ${m.senderName} ($sentVia)!')));
                                                       }
-                                                    } else {
-                                                      final err =
-                                                          await widget.device
-                                                              .launchEmailOrSms(
+                                                    } else if (context.mounted) {
+                                                      final err = await VoiceAssistant
+                                                          .launchWithNumberFallback(
+                                                        context,
+                                                        device: widget.device,
                                                         channel: m.channel,
                                                         address:
                                                             m.senderAddress,
@@ -519,15 +526,15 @@ class _InboxScreenState extends State<InboxScreen> {
                                                     }
                                                     await _load();
                                                   },
-                                                  child:
-                                                      const Text('Auto-Send AI'),
+                                                  child: Text(
+                                                      AppI18n.t('Auto-Send AI', 'إرسال تلقائي')),
                                                 ),
                                                 const SizedBox(width: 8),
                                                 FilledButton.tonal(
                                                   onPressed: () =>
                                                       _openReplyDialog(m),
-                                                  child: const Text(
-                                                      'Review & Send'),
+                                                  child: Text(AppI18n.t(
+                                                      'Review & Send', 'مراجعة وإرسال')),
                                                 ),
                                               ],
                                             ),
