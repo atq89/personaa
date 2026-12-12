@@ -41,9 +41,9 @@ if not exist ".venv\Scripts\python.exe" (
 )
 
 set "VENV_PY=.venv\Scripts\python.exe"
-"%VENV_PY%" -c "import kokoro, soundfile, piper, qrcode" >nul 2>&1
+"%VENV_PY%" -c "import kokoro, soundfile, piper, qrcode, faster_whisper" >nul 2>&1
 if errorlevel 1 (
-    echo Installing Kokoro ^(EN^) and Piper ^(AR^) local voice dependencies in Python 3.11...
+    echo Installing Kokoro ^(EN^), Piper ^(AR^) and Whisper ^(call transcripts^) dependencies in Python 3.11...
     "%VENV_PY%" -m pip install --upgrade pip
     "%VENV_PY%" -m pip install -r pc_requirements.txt
     if errorlevel 1 echo [WARN] Voice package install failed; check internet/Python 3.11 wheels. Server will still start.

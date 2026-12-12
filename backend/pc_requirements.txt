@@ -5,3 +5,5 @@ soundfile>=0.12.1
 numpy>=1.26.0
 # Optional: QR code to pair the phone with this PC
 qrcode>=7.4
+# Call transcripts: offline speech recognition (Whisper) for call recordings
+faster-whisper>=1.1.0

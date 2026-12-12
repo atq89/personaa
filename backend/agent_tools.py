@@ -17,6 +17,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
@@ -278,6 +279,24 @@ def prayer_times(lat: float, lon: float) -> dict[str, str]:
 # --------------------------------------------------------------------------- geocoding
 
 _GEO_CACHE: dict[str, dict[str, Any] | None] = {}
+_REV_CACHE: dict[str, str] = {}
+
+
+def reverse_place(lat: float, lon: float, ar: bool = False) -> str:
+    """Name of the town/district at these coordinates (rounded to ~1 km before sending), or '' when unknown."""
+    key = f"{lat:.2f},{lon:.2f},{'ar' if ar else 'en'}"
+    if key in _REV_CACHE:
+        return _REV_CACHE[key]
+    name = ""
+    try:
+        params = {"lat": f"{lat:.2f}", "lon": f"{lon:.2f}", "format": "jsonv2", "zoom": 10, "accept-language": "ar,en" if ar else "en,ar"}
+        r = _json(f"{NOMINATIM.replace('/search', '/reverse')}?{urllib.parse.urlencode(params)}")
+        a = r.get("address") or {}
+        name = str(a.get("city") or a.get("town") or a.get("village") or a.get("suburb") or a.get("county") or a.get("state") or "")
+    except Exception:
+        name = ""
+    _REV_CACHE[key] = name
+    return name
 
 
 def geocode(query: str, near: tuple[float, float] | None = None) -> dict[str, Any] | None:
@@ -520,6 +539,80 @@ def web_search(query: str, limit: int = 5) -> dict[str, Any]:
     return out
 
 
+# --------------------------------------------------------------------------- shopping
+
+_PRICE = re.compile(
+    r"(?:(SAR|SR|USD|AED|EUR|GBP|\$|£|€|ر\.?\s?س\.?|ريال|درهم|د\.إ)\s?(\d[\d,]*(?:\.\d{1,2})?))|"
+    r"(?:(\d[\d,]*(?:\.\d{1,2})?)\s?(SAR|SR|USD|AED|EUR|GBP|ريال|ر\.?\s?س|درهم|\$|£|€))",
+    re.I,
+)
+_CUR = {"sar": "SAR", "sr": "SAR", "ر.س": "SAR", "رس": "SAR", "ريال": "SAR", "usd": "USD", "$": "USD", "aed": "AED", "درهم": "AED",
+        "د.إ": "AED", "eur": "EUR", "€": "EUR", "gbp": "GBP", "£": "GBP"}
+_SA_SHOPS = "amazon.sa noon.com jarir.com extra.com"
+_GCC = ("saudi", "السعودية", "kuwait", "الكويت", "uae", "emirates", "الإمارات", "bahrain", "البحرين", "qatar", "قطر", "oman", "عمان")
+
+
+def _find_price(text: str) -> tuple[float, str] | None:
+    best: tuple[float, str] | None = None
+    for m in _PRICE.finditer(text):
+        cur_raw, num = (m.group(1), m.group(2)) if m.group(1) else (m.group(4), m.group(3))
+        key = re.sub(r"\s", "", cur_raw.lower())
+        cur = _CUR.get(key) or _CUR.get(key.rstrip(".")) or ("SAR" if "س" in key or "ريال" in key else key.upper())
+        try:
+            val = float(num.replace(",", ""))
+        except ValueError:
+            continue
+        if val < 1:
+            continue
+        if best is None or val < best[0]:
+            best = (val, cur)
+    return best
+
+
+def shopping_search(product: str, country: str, ar: bool) -> dict[str, Any]:
+    """Looks the product up in several ways at once (price pages, cheapest stores, the big local shops) and ranks by the
+    lowest price found in the results. `product` must already be masked. Prices come from snippets: they can be stale."""
+    gcc = any(w in (country or "").lower() for w in _GCC) or not country
+    where = "Saudi Arabia" if gcc else country
+    queries = [
+        f"{product} price {where}",
+        f"{product} cheapest online store {where}",
+        f"{product} {_SA_SHOPS}" if gcc else f"{product} amazon ebay walmart price",
+    ]
+    if ar:
+        queries.append(f"سعر {product} أرخص")
+    with ThreadPoolExecutor(max_workers=len(queries)) as ex:
+        found = list(ex.map(lambda qq: web_search(qq, 8), queries))
+    offers: dict[str, dict[str, Any]] = {}
+    for res in found:
+        for r in res.get("results", []):
+            url = r.get("url", "")
+            host = re.sub(r"^www\.", "", urllib.parse.urlparse(url).netloc.lower())
+            key = host + re.sub(r"\W+", "", r.get("title", "").lower())[:30]
+            if not host or key in offers:
+                continue
+            pr = _find_price(f"{r.get('title', '')} {r.get('snippet', '')}")
+            offers[key] = {
+                "title": r.get("title", "")[:110], "site": host, "url": url,
+                "price": pr[0] if pr else None, "currency": pr[1] if pr else "",
+                "price_text": f"{pr[0]:g} {pr[1]}" if pr else "",
+            }
+    rows = list(offers.values())
+    # Same currency as the most common one only, so SAR is never ranked against USD.
+    curs = [o["currency"] for o in rows if o["price"] is not None]
+    main = max(set(curs), key=curs.count) if curs else ""
+    priced = sorted((o for o in rows if o["price"] is not None and o["currency"] == main), key=lambda o: o["price"])
+    other = [o for o in rows if o not in priced]
+    out: dict[str, Any] = {
+        "product": product, "queries_sent": queries, "currency": main,
+        "offers": (priced + other)[:8],
+        "note": "Prices are read from search-result snippets: they may be out of date or exclude VAT and delivery. Open the link to confirm.",
+    }
+    if not rows:
+        out["error"] = "search service unreachable or no results"
+    return out
+
+
 # --------------------------------------------------------------------------- intents
 
 _PERSONAL = re.compile(
@@ -557,6 +650,21 @@ _RX_WEB_FRESH = re.compile(
     r"release date|opening hours|reviews?)\b|"
     r"(آخر|اخبار|أخبار|سعر|أسعار|اسعار|كم سعر|سعر صرف|الآن|حالياً|حاليا|نتيجة|مباراة|ساعات العمل)",
     re.I,
+)
+_RX_SHOP = re.compile(
+    r"\b(cheapest|cheaper|cheap|lowest price|best price|best deal|good deal|deals?|discount|coupon|promo code|compare prices?|"
+    r"price comparison|where (?:can i|to|do i) (?:buy|get|order)|buy|order online|in stock|on sale|affordable|budget)\b|"
+    r"(أرخص|ارخص|رخيص|أفضل سعر|افضل سعر|أقل سعر|اقل سعر|عروض|خصم|كوبون|قارن|مقارنة الأسعار|وين أشتري|وين اشتري|أين أشتري|اين اشتري|اشتري|للبيع|متوفر)",
+    re.I,
+)
+_SHOP_NOISE = re.compile(
+    r"(?i)\b(find|show|get|give|search|look(?:ing)? for|look ?up|google|compare|check|tell|me|us|for|the|a|an|i|want|need|to|can|you|please|"
+    r"where|what(?:'s| is)?|which|is|are|cheapest|cheaper|cheap|lowest|best|good|price|prices|deal|deals|discount|online|buy|order|"
+    r"in stock|on sale|affordable|store|stores|shop|shops|website|websites|internet|web|from|at|in|around|near|on|of|about)\b"
+)
+_SHOP_NOISE_AR = re.compile(
+    r"(?:^|\s)(?:ابحث|دور|دوّر|لي|عن|أرخص|ارخص|رخيص|أفضل|افضل|أقل|اقل|سعر|اسعار|أسعار|وين|أين|اين|اشتري|أشتري|اشتر|عروض|خصم|"
+    r"قارن|مقارنة|متوفر|اونلاين|أونلاين|على|الانترنت|الإنترنت|في|من|ال|ابي|أبي|ابغى|أبغى|ابغا|أريد|اريد|ممكن|لو سمحت)(?=\s|$)"
 )
 _RX_WHO = re.compile(r"\b(who (?:is|was|are)|what (?:is|are|was)|tell me about|explain)\b|(من هو|من هي|ما هو|ما هي|ما هم|عرفني|اشرح)", re.I)
 _RX_CREATE = re.compile(
@@ -603,6 +711,15 @@ _RX_BRIEF = re.compile(
     r"(ملخص|لخص|إحاطة|احاطة|ايش عندي|وش عندي|ماذا عندي|شو عندي|وش الجديد|ايش الجديد|ما الجديد)",
     re.I,
 )
+
+
+def shop_product(query: str) -> str:
+    """The thing being shopped for, without the 'find me the cheapest ... online' words."""
+    q = norm_digits(query)
+    q = re.sub(r"[?!.,،؟:;\"]", " ", q)
+    q = _SHOP_NOISE_AR.sub(" ", q) if is_arabic(q) else _SHOP_NOISE.sub(" ", q)
+    q = _SHOP_NOISE_AR.sub(" ", q)
+    return re.sub(r"\s+", " ", q).strip()[:90]
 
 
 def detect_intents(query: str) -> dict[str, Any]:
@@ -677,6 +794,13 @@ def detect_intents(query: str) -> dict[str, Any]:
     who = bool(_RX_WHO.search(ql)) and not personal and not tool_intent
     doc_asked = bool(_RX_CREATE.search(ql)) and any(rx.search(ql) for _, rx in _DOC_KINDS)
     it["web"] = (explicit or fresh) and not (tool_intent and not explicit) and not (doc_asked and not explicit)
+    # shopping: "cheapest X", "best price for X", "where to buy X", "أرخص X" -> a multi-store price search
+    it["shopping"] = ""
+    if _RX_SHOP.search(ql) and not personal and not tool_intent and not doc_asked and not re.search(r"\b(remind|reminder|to-?do|note)\b|ذكرني|تذكير|سجل", ql):
+        product = shop_product(q)
+        if len(re.findall(r"\w+", product)) >= 1 and len(product) >= 3:
+            it["shopping"] = product
+            it["web"] = False
     it["wiki"] = who and not it["web"]
 
     # documents
@@ -828,6 +952,7 @@ def gather(
     known_names: list[str],
     ar: bool,
     masking_on: bool = True,
+    country: str = "",
 ) -> ToolRun:
     """Runs the live tools the question needs. Network only: touches no app state."""
     run = ToolRun()
@@ -853,13 +978,13 @@ def gather(
 
     # weather
     if it["weather"]:
-        w_lat, w_lon, label = lat, lon, city
+        w_lat, w_lon, label = lat, lon, (reverse_place(lat, lon, ar) or city)
         if it["weather_place"]:
             loc = locate(it["weather_place"])
             if loc:
                 w_lat, w_lon, label = loc
             else:
-                run.data["weather_place_note"] = f"could not find '{it['weather_place']}', showing weather for {city}"
+                run.data["weather_place_note"] = f"could not find '{it['weather_place']}', showing weather for {label}"
         run.data["weather"] = weather(w_lat, w_lon, label)
         run.notes.append("weather")
     if it["prayer"]:
@@ -892,6 +1017,15 @@ def gather(
             r["from"], r["to"] = origin[2], dest[2]
             run.data["directions"] = r
             run.notes.append("route")
+
+    # shopping / price comparison (several masked searches in parallel)
+    if it["shopping"]:
+        sp = mask(it["shopping"])
+        if sp.strip() and "[" not in sp:
+            run.data["shopping"] = shopping_search(sp, country, ar)
+            run.notes.append(f"price search: “{sp}”")
+        else:
+            run.data["shopping"] = {"skipped": "the product description contained private details, so nothing was sent to the internet"}
 
     # web
     if it["web"]:
@@ -982,6 +1116,20 @@ def direct_answer(run: ToolRun, ar: bool) -> str:
             else:
                 s = f"{r['from']} → {r['to']}: " + (f"{r['distance']}, about {r['duration']}." if r.get("distance") else f"straight-line {r['straight_line']}.")
             parts.append(s + f"\n{r['map']}")
+    if "shopping" in d:
+        sh = d["shopping"]
+        if sh.get("skipped"):
+            parts.append(sh["skipped"])
+        elif sh.get("offers"):
+            lines = []
+            for i, o in enumerate(sh["offers"][:5], 1):
+                price = o["price_text"] or ("السعر غير ظاهر" if ar else "price not shown")
+                lines.append(f"{i}. {price} — {o['site']}\n   {o['title']}\n   {o['url']}")
+            head = f"أقل الأسعار التي وجدتها لـ «{sh['product']}»:" if ar else f"Lowest prices I found for “{sh['product']}”:"
+            tail = "الأسعار من نتائج البحث وقد تكون قديمة أو بدون ضريبة وتوصيل؛ افتح الرابط للتأكد." if ar else sh["note"]
+            parts.append(head + "\n" + "\n".join(lines) + "\n" + tail)
+        else:
+            parts.append("تعذر الوصول لنتائج الأسعار الآن." if ar else "I couldn't reach the price search right now.")
     if "web" in d:
         w = d["web"]
         if w.get("results"):
@@ -997,7 +1145,7 @@ def direct_answer(run: ToolRun, ar: bool) -> str:
 
 def is_pure_datetime(run: ToolRun, query: str) -> bool:
     it = run.intents
-    only = it["datetime"] and not (it["weather"] or it["places_cat"] or it["directions"] or it["web"] or it["personal"] or it["doc"])
+    only = it["datetime"] and not (it["weather"] or it["places_cat"] or it["directions"] or it["web"] or it["personal"] or it["doc"] or it["shopping"])
     return bool(only and len(query.split()) <= 9)
 
 
@@ -1025,6 +1173,8 @@ def system_prompt(owner: str, style: str, ar: bool) -> str:
         "If a section has an 'error' or is empty, say that source could not be reached right now and offer what you can do instead.\n"
         "PLACES AND ROUTES: give the name, distance or travel time, and the maps link exactly as provided. Never invent places, phone numbers, opening hours, ratings or prices. "
         "A route from OpenStreetMap has no live traffic: say so when it matters.\n"
+        "SHOPPING: when a 'shopping' section exists, list the 3-5 cheapest offers (price, store, link) lowest first, say prices come from search snippets "
+        "and may be outdated or exclude VAT and delivery, and never claim it is the lowest price on the whole internet. If no offer shows a price, say so and name the stores to check.\n"
         "WEB RESULTS: summarise in your own words, name the source, and say clearly when the snippets do not settle the question. Never present a snippet as verified fact.\n"
         "PRIVACY: web queries were already stripped of personal and confidential details; never ask the user to reveal them and never put them in a search suggestion.\n"
         "DOCUMENTS: when the user wants a presentation, PDF, Excel or Word file, reply in at most 6 lines: confirm what they need, give a short outline, and say a ready-made prompt for Claude and Gemini is attached below your answer. Do not write the whole document.\n"

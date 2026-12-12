@@ -7,6 +7,7 @@ import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 import '../widgets/ui_kit.dart';
+import 'call_archive_screen.dart';
 
 class CallsScreen extends StatefulWidget {
   final ApiClient api;
@@ -262,6 +263,19 @@ class _CallsScreenState extends State<CallsScreen> {
           padding: const EdgeInsets.only(bottom: 96),
           children: [
             if (!_screeningOn && widget.device != null) _screeningBanner(),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
+              child: Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: () => Navigator.of(context).push(
+                    MaterialPageRoute<void>(builder: (_) => CallArchiveScreen(api: widget.api)),
+                  ),
+                  icon: const Icon(Icons.library_books_outlined, size: 18),
+                  label: Text(AppI18n.t('Call archive (transcripts)', 'أرشيف المكالمات (النصوص)')),
+                ),
+              ),
+            ),
             if (_calls.isEmpty)
               EmptyState(
                 icon: Icons.call_outlined,

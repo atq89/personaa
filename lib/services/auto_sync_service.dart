@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
 import 'api_client.dart';
 import 'app_i18n.dart';
+import 'call_recording_sync.dart';
 import 'device_bridge.dart';
 import 'voice_service.dart';
 import 'wake_word_bridge.dart';
@@ -56,11 +57,37 @@ class AutoSyncService with WidgetsBindingObserver {
     syncNow();
     _timer?.cancel();
     _alertTimer?.cancel();
-    _timer = Timer.periodic(const Duration(minutes: 5), (_) => syncNow());
+    // On mobile data (a metered network) the checks run less often to save data; Wi-Fi keeps the full pace.
+    _timer = Timer.periodic(const Duration(minutes: 5), (_) async {
+      if (await _isMetered() && ++_meteredSyncTicks % 3 != 0) return;
+      syncNow();
+    });
     _alertTimer = Timer.periodic(
       const Duration(minutes: 1),
-      (_) => checkProactiveAlerts(),
+      (_) async {
+        if (await _isMetered() && ++_meteredAlertTicks % 5 != 0) return;
+        checkProactiveAlerts();
+      },
     );
+  }
+
+  int _meteredSyncTicks = 0;
+  int _meteredAlertTicks = 0;
+  bool _meteredCache = false;
+  DateTime? _meteredAt;
+  static const MethodChannel _netCh = MethodChannel('personal_assistant/notifications');
+
+  /// True on mobile data or any network Android marks as metered.
+  Future<bool> _isMetered() async {
+    final at = _meteredAt;
+    if (at != null && DateTime.now().difference(at) < const Duration(seconds: 30)) return _meteredCache;
+    try {
+      _meteredCache = (await _netCh.invokeMethod<bool>('netMetered')) ?? false;
+    } catch (_) {
+      _meteredCache = false;
+    }
+    _meteredAt = DateTime.now();
+    return _meteredCache;
   }
 
   void stop() {
@@ -327,7 +354,7 @@ class AutoSyncService with WidgetsBindingObserver {
     // 3. Critical unread messages -> voice prompt & interactive confirmation flow
     try {
       await _loadAnnouncedCritical();
-      final msgs = await api.fetchMessages();
+      final msgs = await api.fetchMessages(limit: 60);
       final unannouncedCritical = msgs
           .where((m) =>
               m.priority == 'critical' &&
@@ -551,6 +578,7 @@ class AutoSyncService with WidgetsBindingObserver {
       });
       await step(_drainNotifications);
       await step(_drainCalls);
+      await step(() => CallRecordingSync.run(api));
       await step(checkProactiveAlerts);
 
       lastSyncedAt = DateTime.now();

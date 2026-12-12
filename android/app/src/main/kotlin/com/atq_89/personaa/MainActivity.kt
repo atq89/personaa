@@ -381,6 +381,45 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                             result.success(WakeWord.start(this))
                         }
                     }
+                    "callRecInfo" -> {
+                        result.success(
+                            mapOf(
+                                "manufacturer" to (Build.MANUFACTURER ?: ""),
+                                "sdk" to Build.VERSION.SDK_INT,
+                                "access" to CallRecordings.hasAccess(this),
+                                "recording" to ConversationRecorderService.recording,
+                                "recSeconds" to (if (ConversationRecorderService.recording) (System.currentTimeMillis() - ConversationRecorderService.startedAt) / 1000 else 0L)
+                            )
+                        )
+                    }
+                    "callRecScan" -> {
+                        val since = (call.argument<Number>("sinceSec") ?: 0).toLong()
+                        val lim = (call.argument<Number>("limit") ?: 20).toInt()
+                        result.success(CallRecordings.scan(this, since, lim))
+                    }
+                    "callRecRead" -> {
+                        val id = (call.argument<Number>("id") ?: 0).toLong()
+                        Thread {
+                            val b = CallRecordings.read(this, id)
+                            runOnUiThread { result.success(b) }
+                        }.start()
+                    }
+                    "openPhoneApp" -> result.success(CallRecordings.openPhoneApp(this))
+                    "convRecStart" -> result.success(WakeWord.hasMic(this) && ConversationRecorderService.start(this))
+                    "convRecStop" -> {
+                        Thread {
+                            val r = ConversationRecorderService.stop(this)
+                            runOnUiThread {
+                                result.success(if (r == null) null else mapOf("path" to r.first, "seconds" to r.second))
+                            }
+                        }.start()
+                    }
+                    "netMetered" -> {
+                        val metered = try {
+                            (getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager).isActiveNetworkMetered
+                        } catch (_: Throwable) { false }
+                        result.success(metered)
+                    }
                     "wakeStop" -> {
                         WakeWord.setConfig(this, mapOf("enabled" to false))
                         WakeWord.stop(this)
@@ -394,6 +433,9 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 "running" to WakeWordService.isRunning(),
                                 "mic" to WakeWord.hasMic(this),
                                 "note" to (p.getString("wake_note", "") ?: ""),
+                                "level" to WakeWordService.micLevel,
+                                "lastWakeAt" to WakeWordService.lastWakeAt,
+                                "wakeCount" to WakeWordService.wakeCount,
                                 "hasProfile" to !(p.getString("eagle_profile", "") ?: "").isEmpty(),
                                 "hasPpn" to !(p.getString("ppn_path", "") ?: "").isEmpty(),
                                 "enrollState" to WakeWord.enrollState,

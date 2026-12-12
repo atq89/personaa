@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
+import '../models/call_archive_models.dart';
 import 'app_i18n.dart';
 import 'device_bridge.dart';
 import 'gemini_models.dart';
@@ -226,10 +227,11 @@ class ApiClient {
     return AssistantProfile.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
   }
 
-  Future<List<AssistantMessage>> fetchMessages() async {
+  /// [limit] asks the PC server for only the newest N messages (background checks use it to save mobile data).
+  Future<List<AssistantMessage>> fetchMessages({int? limit}) async {
     if (isStandalone) return local.fetchMessages();
     final res = await http
-        .get(Uri.parse('$_base/messages'), headers: _headers)
+        .get(Uri.parse(limit == null ? '$_base/messages' : '$_base/messages?limit=$limit'), headers: _headers)
         .timeout(const Duration(seconds: 30));
     if (res.statusCode != 200) {
       _fail('Load messages', res);
@@ -729,6 +731,90 @@ class ApiClient {
     } catch (e) {
       return {'ok': false, 'detail': 'Email test error: $e'};
     }
+  }
+
+  // ---------------------------------------------------------------- call archive (PC server only)
+
+  void _needPc() {
+    if (isStandalone) {
+      throw Exception(AppI18n.t('Call transcripts need your PC server (Settings > Connections).', 'نسخ المكالمات يحتاج خادم الكمبيوتر (الإعدادات > الاتصال).'));
+    }
+  }
+
+  Future<Map<String, dynamic>> _callJson(String method, String path, {Object? body, int seconds = 30}) async {
+    _needPc();
+    final uri = Uri.parse('$_base$path');
+    final http.Response res;
+    switch (method) {
+      case 'POST':
+        res = await http.post(uri, headers: _headers, body: jsonEncode(body ?? {})).timeout(Duration(seconds: seconds));
+      case 'DELETE':
+        res = await http.delete(uri, headers: _headers).timeout(Duration(seconds: seconds));
+      default:
+        res = await http.get(uri, headers: _headers).timeout(Duration(seconds: seconds));
+    }
+    if (res.statusCode != 200) _fail('Call archive', res);
+    final j = jsonDecode(utf8.decode(res.bodyBytes));
+    return j is Map ? Map<String, dynamic>.from(j) : <String, dynamic>{};
+  }
+
+  Future<CallArchiveSettings> fetchCallSettings() async =>
+      CallArchiveSettings.fromJson(await _callJson('GET', '/call-archive/settings', seconds: 10));
+
+  Future<CallArchiveSettings> saveCallSettings(Map<String, dynamic> patch) async {
+    await _callJson('POST', '/call-archive/settings', body: patch);
+    return fetchCallSettings();
+  }
+
+  Future<List<CallArchiveItem>> fetchCallArchive({String q = ''}) async {
+    final j = await _callJson('GET', q.trim().isEmpty ? '/call-archive' : '/call-archive?q=${Uri.encodeQueryComponent(q.trim())}');
+    return [
+      for (final e in (j['items'] as List? ?? const []))
+        if (e is Map) CallArchiveItem.fromJson(Map<String, dynamic>.from(e)),
+    ];
+  }
+
+  Future<CallArchiveRecord> fetchCallRecord(String id) async =>
+      CallArchiveRecord.fromJson(await _callJson('GET', '/call-archive/$id'));
+
+  Future<void> deleteCallRecord(String id) async => _callJson('DELETE', '/call-archive/$id');
+
+  Future<void> retryCallRecord(String id) async => _callJson('POST', '/call-archive/$id/retry');
+
+  Future<void> requestCallTranslation(String id, String to) async =>
+      _callJson('POST', '/call-archive/$id/translate', body: {'to': to});
+
+  /// Adds (or dismisses) one suggestion: the PC creates the appointment, reminder or goal.
+  Future<void> applyCallSuggestion(String id, String suggestionId, {bool dismiss = false}) async =>
+      _callJson('POST', '/call-archive/$id/suggestion', body: {'suggestion_id': suggestionId, 'action': dismiss ? 'dismiss' : 'add'});
+
+  /// Sends one recording to the PC for transcription. The same recording (same [key]) is never processed twice.
+  Future<void> uploadCallAudio(
+    Uint8List bytes, {
+    required String source,
+    required String key,
+    required String fileName,
+    String startedIso = '',
+    String callerName = '',
+    String callerNumber = '',
+  }) async {
+    _needPc();
+    final q = {
+      'source': source,
+      'key': key,
+      'name': fileName,
+      if (startedIso.isNotEmpty) 'started': startedIso,
+      if (callerName.isNotEmpty) 'caller_name': callerName,
+      if (callerNumber.isNotEmpty) 'caller_number': callerNumber,
+    };
+    final res = await http
+        .post(
+          Uri.parse('$_base/call-archive/upload').replace(queryParameters: q),
+          headers: {..._headers, 'Content-Type': 'application/octet-stream'},
+          body: bytes,
+        )
+        .timeout(const Duration(minutes: 6));
+    if (res.statusCode != 200) _fail('Upload call recording', res);
   }
 
   Future<List<Map<String, String>>> fetchKokoroVoices() async {

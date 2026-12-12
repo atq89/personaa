@@ -8,6 +8,7 @@ connects privately from anywhere in a single window.
 from __future__ import annotations
 
 import base64
+import gzip
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import email
@@ -40,6 +41,8 @@ from xml.sax.saxutils import escape as xml_escape
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tools  # noqa: E402
 import agent_brief  # noqa: E402
+import call_archive  # noqa: E402
+import stt as call_stt  # noqa: E402
 
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PA_PORT", "8787"))
@@ -1447,13 +1450,134 @@ def _parse_time_of_day(text: str) -> str | None:
     return None
 
 
+# --------------------------------------------------------------------------- call archive (transcripts)
+
+_ARCHIVE: Any = None
+_ARCHIVE_LOCK = threading.Lock()
+
+
+def _archive_owner_terms() -> tuple[str, list[str]]:
+    """Owner name plus names the speech engine should spell correctly (people from messages and appointments)."""
+    with STATE_LOCK:
+        st = _load_state()
+        owner = str(st["profile"].get("name", "") or "")
+        names: list[str] = []
+        for m in st.get("messages", [])[-60:]:
+            n = str(m.get("sender_name", "")).strip()
+            if n and "@" not in n and not n.isdigit() and n not in names:
+                names.append(n)
+        for a in st.get("appointments", [])[-30:]:
+            n = str(a.get("with_person", "")).strip()
+            if n and n not in names:
+                names.append(n)
+    return owner, names[:20]
+
+
+def _archive_twilio_pending() -> list[dict[str, Any]]:
+    """Calls Personaa answered that have finished (hung up / idle for 2 minutes) and are not archived yet."""
+    out: list[dict[str, Any]] = []
+    changed = False
+    now = time.time()
+    with STATE_LOCK:
+        st = _load_state()
+        for row in st.get("calls", []):
+            if not row.get("call_sid") or row.get("archived"):
+                continue
+            try:
+                started = datetime.fromisoformat(str(row.get("started_at", ""))).timestamp()
+            except ValueError:
+                started = now
+            if now - started > 7 * 86400:
+                continue
+            last = float(row.get("last_at") or started)
+            if row.get("status") != "completed" and now - last < 120:
+                continue
+            if "Caller:" not in str(row.get("transcript", "")):
+                row["archived"] = True  # nobody spoke: nothing to archive
+                changed = True
+                continue
+            out.append(dict(row))
+        if changed:
+            _save_state(st)
+    return out
+
+
+def _archive_twilio_done(call_sid: str) -> None:
+    with STATE_LOCK:
+        st = _load_state()
+        for row in st.get("calls", []):
+            if row.get("call_sid") == call_sid:
+                row["archived"] = True
+        _save_state(st)
+
+
+def _call_archive() -> Any:
+    global _ARCHIVE
+    with _ARCHIVE_LOCK:
+        if _ARCHIVE is None:
+            host = call_archive.Host()
+            host.llm = lambda prompt: ollama_chat(prompt, timeout=150)
+            host.owner_and_terms = _archive_owner_terms
+            host.twilio_pending = _archive_twilio_pending
+            host.twilio_done = _archive_twilio_done
+            _ARCHIVE = call_archive.Archive(DATA_DIR, host)
+            _ARCHIVE.start()
+        return _ARCHIVE
+
+
+def _apply_call_suggestion(rec: dict[str, Any], sug: dict[str, Any]) -> tuple[bool, str, int | None]:
+    """Creates the appointment / reminder / goal behind one suggestion. Returns (ok, message, new_id)."""
+    title = str(sug.get("title", "")).strip()
+    kind = str(sug.get("type", "task"))
+    date, tm = str(sug.get("date", "")), str(sug.get("time", ""))
+    person = str(sug.get("person", "") or rec.get("caller_name") or rec.get("caller_number") or "")
+    today = datetime.now().strftime("%Y-%m-%d")
+    with STATE_LOCK:
+        st = _load_state()
+        new_id: int | None = None
+        if kind == "goal":
+            row = {
+                "id": _alloc_id(st), "title": title, "category": "personal", "target_date": date, "progress_pct": 0,
+                "reminder_hhmm": "09:00", "last_tip": "", "last_tip_at": datetime.now().isoformat(), "status": "active",
+                "priority": "serious", "horizon": "lifetime",
+            }
+            st["goals"].append(row)
+            _record_lifestyle_signal(st, goal_category="personal", topic=f"goal:serious:{title}")
+            new_id = row["id"]
+        elif kind == "reminder" and (not date or date == today):
+            row = {"id": _alloc_id(st), "title": title, "time_hhmm": tm or "18:00"}
+            st.setdefault("reminders", []).append(row)
+            new_id = row["id"]
+        elif kind == "task" and not date:
+            row = {"id": _alloc_id(st), "title": title, "time_hhmm": tm or "09:00"}
+            st.setdefault("reminders", []).append(row)
+            new_id = row["id"]
+        else:
+            # Meetings, and dated tasks/reminders: they become calendar items so they alert and show in the brief.
+            label = title if kind == "appointment" else f"To do: {title}"
+            start = f"{date}T{tm or ('09:00' if kind != 'appointment' else '10:00')}"
+            appt = _book_appointment(st, label, person, start, source="call_action", duration_minutes=30 if kind == "appointment" else 15)
+            if appt is None:
+                return False, "That time is in your sleeping hours, already passed or clashes with another appointment.", None
+            new_id = appt["id"]
+        _save_state(st)
+    return True, "Added.", new_id
+
+
 class PersonaaHandler(BaseHTTPRequestHandler):
     server_version = "PersonaaPC/1.1"
 
     def _send_json(self, code: int, data: Any) -> None:
         raw = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        gz = False
+        # Large answers (such as the message list) are compressed when the client accepts it: saves mobile data.
+        if len(raw) > 1024 and "gzip" in (self.headers.get("Accept-Encoding") or "").lower():
+            raw = gzip.compress(raw, 5)
+            gz = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
+        if gz:
+            self.send_header("Content-Encoding", "gzip")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
@@ -1536,12 +1660,21 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
+        if path.startswith("/call-archive"):
+            self._call_archive_get(path, parsed)
+            return
+
         with STATE_LOCK:
             st = _load_state()
             if path == "/profile":
                 self._send_json(200, st["profile"])
             elif path == "/messages":
-                self._send_json(200, list(reversed(st["messages"])))
+                msgs = list(reversed(st["messages"]))
+                try:
+                    lim = int((urllib.parse.parse_qs(parsed.query).get("limit") or ["0"])[0])
+                except ValueError:
+                    lim = 0
+                self._send_json(200, msgs[:lim] if lim > 0 else msgs)
             elif path == "/calls":
                 self._send_json(200, list(reversed(st["calls"])))
             elif path == "/ignored-senders":
@@ -1631,10 +1764,84 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             else:
                 self._send_json(404, {"error": f"Unknown PATCH: {path}"})
 
+    def _call_archive_get(self, path: str, parsed: Any) -> None:
+        arc = _call_archive()
+        if path == "/call-archive":
+            q = (urllib.parse.parse_qs(parsed.query).get("q") or [""])[0]
+            self._send_json(200, {"settings": arc.settings(), "engine": call_stt.status(), "items": arc.list(q)})
+            return
+        if path == "/call-archive/settings":
+            self._send_json(200, {"settings": arc.settings(), "engine": call_stt.status()})
+            return
+        m = re.fullmatch(r"/call-archive/([\w-]+)", path)
+        rec = arc.get(m.group(1)) if m else None
+        if rec is None:
+            self._send_json(404, {"error": "Call not found"})
+        else:
+            self._send_json(200, rec)
+
+    def _call_archive_upload(self, parsed: Any) -> None:
+        arc = _call_archive()
+        prm = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+        source = prm.get("source", "phone_recording")
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if not arc.source_enabled(source if source in call_archive.SOURCES else "phone_recording"):
+            self._send_json(403, {"error": "Call transcripts are switched off. Turn them on in Settings > Call transcripts."})
+            return
+        if length <= 0 or length > call_archive.MAX_UPLOAD:
+            self._send_json(400 if length <= 0 else 413, {"error": "Recording is empty or larger than 300 MB."})
+            return
+        data = self.rfile.read(length)
+        name = prm.get("name", "")
+        meta = {
+            "source": source, "client_key": prm.get("key", ""), "started_at": prm.get("started", ""),
+            "caller_name": prm.get("caller_name", ""), "caller_number": prm.get("caller_number", ""),
+            "ext": name.rsplit(".", 1)[-1] if "." in name else "m4a",
+        }
+        self._send_json(200, arc.submit_audio(data, meta))
+
+    def _call_archive_post(self, path: str, body: dict[str, Any]) -> None:
+        arc = _call_archive()
+        if path == "/call-archive/settings":
+            self._send_json(200, arc.set_settings(body))
+            return
+        m = re.fullmatch(r"/call-archive/([\w-]+)/(suggestion|translate|retry)", path)
+        rec = arc.get(m.group(1)) if m else None
+        if not m or rec is None:
+            self._send_json(404, {"error": "Call not found"})
+            return
+        rid, action = m.group(1), m.group(2)
+        if action == "translate":
+            ok = arc.request_translation(rid, str(body.get("to", "")))
+            self._send_json(200 if ok else 400, {"queued": ok})
+        elif action == "retry":
+            if rec.get("status") == "error":
+                arc._set(rid, status="queued", error="")
+                arc.q.put(("audio" if rec.get("source") != "twilio" else "text", rid))
+            self._send_json(200, {"queued": True})
+        else:
+            sid = str(body.get("suggestion_id", ""))
+            sug = next((x for x in rec.get("suggestions", []) if x.get("id") == sid), None)
+            if sug is None:
+                self._send_json(404, {"error": "Suggestion not found"})
+            elif str(body.get("action", "add")) == "dismiss":
+                self._send_json(200, {"suggestion": arc.mark_suggestion(rid, sid, "dismissed")})
+            else:
+                ok, msg, new_id = _apply_call_suggestion(rec, sug)
+                if ok:
+                    arc.mark_suggestion(rid, sid, "added")
+                    self._send_json(200, {"ok": True, "id": new_id, "type": sug.get("type")})
+                else:
+                    self._send_json(400, {"error": msg})
+
     def _do_DELETE(self) -> None:
         if not self._check_auth():
             return
         path = urllib.parse.urlparse(self.path).path.rstrip("/")
+        mc = re.fullmatch(r"/call-archive/([\w-]+)", path)
+        if mc:
+            self._send_json(200, {"deleted": _call_archive().delete(mc.group(1))})
+            return
         m = re.fullmatch(r"/(goals|messages|appointments)/(\d+)", path)
         if not m:
             self._send_json(404, {"error": f"Unknown DELETE: {path}"})
@@ -1675,6 +1882,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     st["calls"].append(row)
                 if speech:
                     row["transcript"] += f"Caller: {speech}\n"
+                row["last_at"] = int(time.time())
                 transcript_so_far = row["transcript"]
                 ai_raw = ollama_chat_unlocked(
                     st,
@@ -1715,8 +1923,16 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
 
+        if path == "/call-archive/upload":
+            self._call_archive_upload(parsed)
+            return
+
         raw_payload = self._read_any_json()
         body = raw_payload if isinstance(raw_payload, dict) else {}
+
+        if path.startswith("/call-archive"):
+            self._call_archive_post(path, body)
+            return
 
         if path == "/tts/kokoro":
             wav = synthesize_kokoro_wav(
@@ -1912,7 +2128,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 masking_on = bool(prof.get("pii_masking_enabled", 1))
                 style = str(prof.get("assistant_style", "mate"))
                 tool_run = _run_unlocked(
-                    st, agent_tools.gather, query, cur_lat, cur_lon, city, owner, conf_terms, known_names, ar_q, masking_on,
+                    st, agent_tools.gather, query, cur_lat, cur_lon, city, owner, conf_terms, known_names, ar_q, masking_on, country,
                 )
                 prof = st["profile"]
                 it = tool_run.intents
@@ -1994,7 +2210,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                         (fallback + "\n\n" if fallback else "")
                         + ("(المساعد المحلي Ollama لا يستجيب؛ شغّل `ollama serve` على الكمبيوتر.)" if ar_q else "(The local AI, Ollama, is not responding: run `ollama serve` on your PC.)")
                     )
-                if tool_run.notes and (it["web"] or it["wiki"]):
+                if tool_run.notes and (it["web"] or it["wiki"] or it["shopping"]):
                     reply += "\n\n🔎 " + ("; ".join(tool_run.notes))
                 if tool_run.prompts:
                     reply += agent_tools.format_prompts(tool_run.prompts)
@@ -2363,11 +2579,15 @@ def main() -> None:
         pass
     srv = ThreadingHTTPServer((HOST, PORT), PersonaaHandler)
     tunnel_proc = _start_cloudflared(PORT)
+    _call_archive()  # starts the background worker (call transcripts) and resumes unfinished jobs
     print("=" * 68)
     print("Personaa Private PC Server")
     print(f"Local URL      : http://{HOST}:{PORT}")
     print(f"Remote HTTPS   : {REMOTE_URL or '(cloudflared not found or timed out)'}")
     print(f"Ollama URL     : {OLLAMA_URL} (model: {_pick_ollama_model()})")
+    _eng = call_stt.status()
+    print(f"Call transcripts: speech engine {'ready' if _eng['installed'] else 'NOT installed (run start_pc_server.bat again)'}"
+          f" | model {_eng['model']} on {_eng['device']} | noise filter {'on' if _eng['denoise'] else 'off (install ffmpeg to enable)'}")
     print(f"API Token      : {API_TOKEN}")
     print("Enter Remote HTTPS URL & API Token inside Personaa -> Settings,")
     print("or scan the QR code below (Settings -> Connections -> Scan QR from PC).")

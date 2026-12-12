@@ -11,6 +11,7 @@ import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
+import '../widgets/call_transcripts_panel.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/wake_word_panel.dart';
 import 'setup_wizard_screen.dart';
@@ -997,6 +998,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
             title: AppI18n.t('Hands-free "Hi Personaa"', 'التحدث دون لمس "هلا بيرسونا"'),
             subtitle: AppI18n.t('Wake word, summary by voice, locked-phone rules', 'كلمة التنبيه والملخص بالصوت وقواعد الهاتف المقفل'),
             children: [WakeWordPanel(api: widget.api)],
+          ),
+          _section(
+            icon: Icons.phone_in_talk_outlined,
+            title: AppI18n.t('Call transcripts', 'نسخ المكالمات'),
+            subtitle: AppI18n.t('Arabic and English text, summary and suggested actions', 'نص عربي وإنجليزي وملخص وإجراءات مقترحة'),
+            children: [CallTranscriptsPanel(api: widget.api)],
           ),
           _section(
             icon: Icons.phone_missed_outlined,
