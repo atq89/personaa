@@ -9,6 +9,7 @@ import 'pii_guard.dart';
 import 'secure_vault.dart';
 import 'encrypted_store.dart';
 import 'gemini_models.dart';
+import 'message_rules.dart';
 
 class LocalEngine {
   final SecureVault vault = SecureVault();
@@ -428,6 +429,8 @@ class LocalEngine {
     String externalId = '',
     String toHeader = '',
     String ccHeader = '',
+    bool bulk = false,
+    List<String> labels = const [],
   }) async {
     final senderKeyValue = senderKey(senderName, senderAddress);
     if (senderKeyValue.isNotEmpty && (await _ignoredKeys()).contains(senderKeyValue)) {
@@ -455,6 +458,15 @@ class LocalEngine {
       return AssistantMessage.fromJson(existing);
     }
 
+    final triage = MessageRules.classify(
+      channel: channel,
+      senderName: senderName,
+      senderAddress: senderAddress,
+      subject: subject,
+      body: body,
+      bulk: bulk,
+      labels: labels,
+    );
     final profile = await _readProfileMap();
     final owner = (profile['name'] ?? 'User').toString();
     final ownerEmail = (profile['email'] ?? '').toString();
@@ -494,17 +506,21 @@ class LocalEngine {
         'Rules:\n'
         '1. Check if the message is directly addressed to $owner or only CC\'d / addressed to other people. '
         'If addressed to others without a direct request to $owner, set "action_required": false and "priority": "not_important".\n'
-        '2. Choose "priority": "critical" (urgent outage, deadline today, critical escalation), '
-        '"action_needed" (direct request/meeting/decision needed from $owner), '
-        '"attention" (worth keeping an eye on, follow-up soon), or "not_important" (FYI, CC-only, newsletters, addressed to others).\n'
+        '2. Choose "priority": "critical" (a real emergency, outage, safety issue or deadline within hours that needs action now), '
+        '"action_needed" (a real person asks $owner to do, decide, approve or answer something specific), '
+        '"attention" (useful information from a real person, or an important account notice such as security, payment or an appointment, that needs no reply), or '
+        '"not_important" (marketing, promotions, newsletters, social or app notifications, routine receipts, bulk mail, FYI, CC-only, addressed to others). '
+        'Marketing and promotional messages are NEVER attention or higher, even when they say urgent or limited time.\n'
         '3. If the sender confirms/requests a specific free slot from the list, set "chosen_slot_iso" to that exact slot; otherwise set "chosen_slot_iso": "" and if they asked for a meeting, offer 2-3 free slots in "suggested_reply".\n'
         '4. "analysis" MUST cite specific subject details, diagnosis/impact, and 2 concrete proposed solutions or options.\n'
-        '5. $langRule Never write generic filler.\n\n'
+        '5. $langRule Never write generic filler.\n'
+        '6. $kWritingGuide\n\n'
         'Return ONLY valid JSON with keys: '
         '"intent_type" ("meeting_request"|"problem_reported"|"response_needed"|"info_delivered"|"general"), '
         '"priority" ("critical"|"action_needed"|"attention"|"not_important"), '
         '"chosen_slot_iso", "needs_summary", "analysis", "action_required" (bool), "suggested_reply".';
-    final raw = await _generateAi(prompt, knownNames: [senderName]);
+    // Marketing, automated mail and business numbers need no (slow) AI analysis.
+    final raw = triage.kind == MessageKind.human ? await _generateAi(prompt, knownNames: [senderName]) : null;
     final parsed = raw != null ? _extractJson(raw) : null;
 
     String intent = 'general';
@@ -536,29 +552,27 @@ class LocalEngine {
       final topic = subject.trim().isNotEmpty
           ? subject.trim()
           : (body.trim().length > 60 ? '${body.trim().substring(0, 60)}...' : body.trim());
-      if (_hasKeyword(combined, [
-        'urgent', 'asap', 'critical', 'outage', 'down', 'deadline', 'problem', 'issue', 'error', 'broken',
-        'عاجل', 'طارئ', 'مشكلة', 'عطل', 'مستعجل', 'إيقاف'
-      ])) {
+      if (triage.incident) {
         intent = 'problem_reported';
-        priority = _hasKeyword(combined, ['urgent', 'asap', 'critical', 'outage', 'عاجل', 'طارئ'])
-            ? 'critical'
-            : 'action_needed';
+        priority = 'critical';
+        actionReq = true;
+      } else if (triage.urgent) {
+        intent = 'problem_reported';
+        priority = 'action_needed';
         actionReq = true;
       } else if (_hasKeyword(combined, [
-        'appointment', 'meet', 'meeting', 'schedule', 'calendar', 'call', 'موعد', 'اجتماع', 'حجز'
+        'appointment', 'meeting', 'schedule', 'calendar', 'موعد', 'اجتماع', 'حجز'
       ])) {
         intent = 'meeting_request';
         priority = 'action_needed';
         actionReq = true;
-      } else if (body.contains('?') ||
-          _hasKeyword(combined, ['please', 'confirm', 'approve', 'reply', 'send', 'ممكن', 'تأكيد', 'اعتماد'])) {
+      } else if (triage.ask) {
         intent = 'response_needed';
-        priority = 'attention';
+        priority = 'action_needed';
         actionReq = true;
       } else {
         intent = 'info_delivered';
-        priority = 'not_important';
+        priority = 'attention';
         actionReq = false;
       }
       needsSummary = '[$priority] $topic';
@@ -574,7 +588,23 @@ class LocalEngine {
               : 'Hello, regarding "$topic": I reviewed your note. Would you prefer we proceed directly or align on a 15-min call today?');
     }
 
-    if (addressedToOther) {
+    if (triage.kind != MessageKind.human) {
+      actionReq = false;
+      reply = ''; // nothing to answer: do not respond
+      intent = 'info_delivered';
+      priority = triage.kind == MessageKind.automatedImportant ? 'attention' : 'not_important';
+      final label = switch (triage.kind) {
+        MessageKind.marketing => isMsgAr ? 'رسالة تسويقية / دعائية' : 'Marketing / promotional message',
+        MessageKind.commercial => isMsgAr ? 'رقم تجاري أو مجاني' : 'Business or toll-free number',
+        MessageKind.automated => isMsgAr ? 'إشعار آلي' : 'Automated notification',
+        _ => isMsgAr
+            ? 'إشعار آلي يستحق النظر (أمان أو دفع أو رمز أو دعوة)'
+            : 'Automated notice worth a look (security, payment, code or invitation)',
+      };
+      analysis = isMsgAr ? '$label — لا حاجة للرد.' : '$label — no reply needed.';
+      final sum = subject.trim().isNotEmpty ? subject.trim() : body.trim();
+      needsSummary = sum.length > 140 ? sum.substring(0, 140) : sum;
+    } else if (addressedToOther) {
       actionReq = false;
       priority = 'not_important';
       analysis = 'Not addressed directly to $owner (CC or for another recipient) — FYI only. $analysis';
@@ -925,7 +955,7 @@ class LocalEngine {
         final dResp = await http
             .get(
               Uri.parse(
-                'https://gmail.googleapis.com/gmail/v1/users/me/messages/$id?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc',
+                'https://gmail.googleapis.com/gmail/v1/users/me/messages/$id?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Id&metadataHeaders=Precedence',
               ),
               headers: {'Authorization': 'Bearer $accessToken'},
             )
@@ -938,8 +968,14 @@ class LocalEngine {
         String subject = '(No subject)';
         String toHeader = '';
         String ccHeader = '';
+        bool bulk = false;
         for (final h in headers) {
           final name = (h as Map)['name']?.toString().toLowerCase() ?? '';
+          if (name == 'list-unsubscribe' || name == 'list-id') bulk = true;
+          if (name == 'precedence' &&
+              const ['bulk', 'list', 'junk'].contains(h['value']?.toString().trim().toLowerCase())) {
+            bulk = true;
+          }
           if (name == 'from') from = h['value']?.toString() ?? from;
           if (name == 'subject') subject = h['value']?.toString() ?? subject;
           if (name == 'to') toHeader = h['value']?.toString() ?? toHeader;
@@ -960,6 +996,8 @@ class LocalEngine {
           externalId: id,
           toHeader: toHeader,
           ccHeader: ccHeader,
+          bulk: bulk,
+          labels: [for (final l in (detail['labelIds'] as List? ?? const [])) l.toString()],
         );
         added++;
       }

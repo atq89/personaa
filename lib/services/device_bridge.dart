@@ -41,6 +41,39 @@ class DeviceBridge {
     }
   }
 
+  /// Missed-call auto-reply: enabled flag, message and what is still missing
+  /// (accessibility service, call-log and SMS permissions, WhatsApp).
+  Future<Map<String, dynamic>> getAutoReplyConfig() async {
+    try {
+      final raw = await _nativeChannel.invokeMethod<Map<dynamic, dynamic>>('getAutoReplyConfig');
+      return {for (final e in (raw ?? const {}).entries) e.key.toString(): e.value};
+    } catch (_) {
+      return {};
+    }
+  }
+
+  Future<void> setAutoReplyConfig({required bool enabled, required String message}) async {
+    try {
+      await _nativeChannel.invokeMethod('setAutoReplyConfig', {'enabled': enabled, 'message': message});
+    } catch (_) {}
+  }
+
+  Future<bool> openAccessibilitySettings() async {
+    try {
+      return await _nativeChannel.invokeMethod<bool>('openAccessibilitySettings') ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  /// Call log (to see missed calls) and SMS (fallback for callers without WhatsApp).
+  Future<void> requestAutoReplyPermissions() async {
+    try {
+      await Permission.phone.request();
+      await Permission.sms.request();
+    } catch (_) {}
+  }
+
   /// Opens the phone's QR scanner (Google Play services). Returns the scanned
   /// text, '' when cancelled; throws with a readable message on failure.
   Future<String> scanQrCode() async {

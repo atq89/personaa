@@ -9,6 +9,8 @@ import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 import '../services/local_engine.dart';
 import '../services/voice_assistant.dart';
+import '../services/agent_prompts.dart';
+import '../widgets/prompt_buttons.dart';
 import '../widgets/ui_kit.dart';
 import 'calls_screen.dart';
 
@@ -677,6 +679,14 @@ class _InboxScreenState extends State<InboxScreen> {
                           style: tt.bodySmall,
                         ),
                       ),
+                    ],
+                    if (m.docPrompts.isNotEmpty) ...[
+                      const SizedBox(height: 8),
+                      Text(
+                        AppI18n.t('The sender asks for a file. Ready prompts:', 'المرسل يطلب ملفاً. برومبتات جاهزة:'),
+                        style: tt.bodySmall,
+                      ),
+                      PromptButtons(AgentPrompt.fromJsonList(m.docPrompts)),
                     ],
                   ],
                   const SizedBox(height: 6),

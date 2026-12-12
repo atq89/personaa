@@ -1,8 +1,11 @@
 import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:personaa/main.dart';
+import 'package:personaa/models/assistant_models.dart';
+import 'package:personaa/services/agent_prompts.dart';
 import 'package:personaa/services/api_client.dart';
 import 'package:personaa/services/local_engine.dart';
+import 'package:personaa/services/message_rules.dart';
 import 'package:personaa/services/pii_guard.dart';
 import 'package:personaa/services/voice_assistant.dart';
 import 'package:shared_preferences/shared_preferences.dart';
@@ -304,5 +307,59 @@ void main() {
     expect(await engine.fetchIgnoredSenders(), isEmpty);
     await engine.bulkMessages([promo.id], 'delete');
     expect((await engine.fetchMessages()).length, 1);
+  });
+  test('Message rules: marketing, automated and commercial numbers are low priority', () async {
+    MessageTriage t(String ch, String name, String addr, String subj, String body, {bool bulk = false}) =>
+        MessageRules.classify(channel: ch, senderName: name, senderAddress: addr, subject: subj, body: body, bulk: bulk);
+    expect(t('email', 'Nike', 'hello@e.nike.com', 'Black Friday 40% off', 'Shop now. Unsubscribe').kind, MessageKind.marketing);
+    expect(t('email', 'Jarir', 'offers@jarir.com', 'عرض خاص', 'خصم 30% لإلغاء الاشتراك اضغط هنا').kind, MessageKind.marketing);
+    expect(t('email', 'Shop', 'shop@brand.com', 'Hi', 'weekly digest', bulk: true).kind, MessageKind.marketing);
+    expect(t('email', 'GitHub', 'noreply@github.com', 'Security alert', 'new sign-in').kind, MessageKind.automatedImportant);
+    expect(t('email', 'Bank', 'no-reply@bank.com', 'Statement', 'Your statement is ready').kind, MessageKind.automated);
+    expect(t('sms', '800 123 4567', '8001234567', '', 'Win a prize').kind, MessageKind.commercial);
+    final human = t('email', 'Ali', 'ali@corp.com', 'Quote', 'Can you send the quote by tomorrow please?');
+    expect(human.kind, MessageKind.human);
+    expect(human.ask, isTrue);
+    expect(t('email', 'Boss', 'boss@corp.com', 'Server down', 'production outage right now').incident, isTrue);
+
+    for (final n in ['800 124 5678', '+966 800 124 5678', '920001234', '+18005551234', '12345', 'ALRAJHI']) {
+      expect(MessageRules.isCommercialNumber(n), isTrue, reason: n);
+    }
+    for (final n in ['+966501234567', '0501234567', '+14155550123', 'Omar']) {
+      expect(MessageRules.isCommercialNumber(n), isFalse, reason: n);
+    }
+
+    SharedPreferences.setMockInitialValues({});
+    final engine = LocalEngine();
+    final promo = await engine.ingestMessage(
+      channel: 'email',
+      senderName: 'Nike <hello@e.nike.com>',
+      senderAddress: 'hello@e.nike.com',
+      subject: 'Black Friday: 40% off',
+      body: 'Shop now. Limited time. Unsubscribe',
+    );
+    expect(promo.priority, 'not_important');
+    expect(promo.suggestedReply, isEmpty);
+    expect(promo.actionRequired, isFalse);
+  });
+  test('Agent replies split into text and Claude/Gemini prompts', () {
+    const raw = 'Here is the outline.\n\n[[PROMPT|Claude|pptx]]\nMake slides\nabout X\n[[/PROMPT]]\n\n'
+        '[[PROMPT|Gemini|pptx]]\nMake slides in Google Slides\n[[/PROMPT]]';
+    final parsed = AgentPrompt.split(raw);
+    expect(parsed.text, 'Here is the outline.');
+    expect(parsed.prompts.length, 2);
+    expect(parsed.prompts.first.target, 'Claude');
+    expect(parsed.prompts.first.text, 'Make slides\nabout X');
+    final back = AgentPrompt.decodeList(AgentPrompt.encodeList(parsed.prompts));
+    expect(back.last.target, 'Gemini');
+    expect(AgentPrompt.split('plain answer').prompts, isEmpty);
+
+    final msg = AssistantMessage.fromJson({
+      'id': 1,
+      'doc_prompts': [
+        {'target': 'Claude', 'kind': 'xlsx', 'text': 'Build a sheet'},
+      ],
+    });
+    expect(AgentPrompt.fromJsonList(msg.docPrompts).single.kind, 'xlsx');
   });
 }

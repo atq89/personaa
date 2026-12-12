@@ -65,6 +65,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _quietHours = true;
   bool _notifAccessEnabled = false;
   bool _screeningEnabled = false;
+  bool _arEnabled = false;
+  bool _arAccessibility = false;
+  bool _arCallLog = false;
+  bool _arSms = false;
+  bool _arWhatsapp = true;
+  final _arMessageCtrl = TextEditingController();
   bool _geminiSet = false;
   bool _openaiSet = false;
   bool _emailSet = false;
@@ -96,7 +102,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _nameCtrl, _emailCtrl, _phoneCtrl, _cityCtrl, _countryCtrl, _backendCtrl, _tokenCtrl,
       _confidentialCtrl, _voicePhraseCtrl, _geminiCtrl, _openAiCtrl, _emailUserCtrl, _emailPassCtrl,
       _emailImapCtrl, _emailSmtpCtrl, _haUrlCtrl, _haTokenCtrl, _twilioSidCtrl, _twilioTokenCtrl,
-      _twilioNumCtrl,
+      _twilioNumCtrl, _arMessageCtrl,
     ]) {
       c.dispose();
     }
@@ -122,6 +128,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         notifOk = await _native.invokeMethod<bool>('isNotificationAccessEnabled') ?? false;
       } catch (_) {}
       final screening = await widget.device.isCallScreeningEnabled();
+      final ar = await widget.device.getAutoReplyConfig();
       final perms = await widget.device.getPermissionStatuses();
       // If the profile cannot be loaded we must NOT show an empty form:
       // saving it would overwrite the real profile with blanks.
@@ -152,6 +159,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _speechLang = speechLang;
         _notifAccessEnabled = notifOk;
         _screeningEnabled = screening;
+        _arEnabled = ar['enabled'] == true;
+        _arAccessibility = ar['accessibilityEnabled'] == true;
+        _arCallLog = ar['callLogGranted'] == true;
+        _arSms = ar['smsGranted'] == true;
+        _arWhatsapp = ar['whatsappInstalled'] != false;
+        final savedMsg = (ar['message'] ?? '').toString().trim();
+        _arMessageCtrl.text = savedMsg.isNotEmpty ? savedMsg : _defaultMissedCallMessage();
         _perms = perms;
         _openAiVoice = openAiVoice;
         _assistantStyle = p.assistantStyle;
@@ -238,6 +252,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await AutoSyncService.setQuietHoursEnabled(_quietHours);
+      await widget.device.setAutoReplyConfig(enabled: _arEnabled, message: _arMessageCtrl.text);
       await VoiceAssistant.setPassphrase(_voicePhraseCtrl.text);
       await widget.api.updateProfile(payload);
       _geminiCtrl.clear();
@@ -252,6 +267,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
       if (mounted) Ui.toast(context, AppI18n.t('Save failed: ${Ui.err(e)}', 'فشل الحفظ: ${Ui.err(e)}'));
     } finally {
       if (mounted) setState(() => _saving = false);
+    }
+  }
+
+  String _defaultMissedCallMessage() => AppI18n.t(
+        'Hi, sorry I missed your call. I will get back to you as soon as I can. (Automatic reply)',
+        'السلام عليكم، آسف لأنني لم أتمكن من الرد على مكالمتك. سأعاود الاتصال بك في أقرب وقت. (رد تلقائي)',
+      );
+
+  Future<void> _onAutoReplyToggled(bool v) async {
+    setState(() => _arEnabled = v);
+    if (v) {
+      await widget.device.requestAutoReplyPermissions();
+    }
+    await widget.device.setAutoReplyConfig(enabled: v, message: _arMessageCtrl.text);
+    if (!mounted) return;
+    await _load();
+    if (v && mounted && !_arAccessibility) {
+      Ui.toast(
+        context,
+        AppI18n.t('Now turn on "Personaa missed-call reply" under Accessibility for automatic WhatsApp sending.',
+            'الآن فعّل "Personaa missed-call reply" في إمكانية الوصول للإرسال التلقائي عبر واتساب.'),
+      );
     }
   }
 
@@ -458,13 +495,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
   }
 
   Widget _field(TextEditingController c, String label,
-      {bool obscure = false, String? hint, String? helper, TextInputType? type}) {
+      {bool obscure = false, String? hint, String? helper, TextInputType? type, int lines = 1}) {
     return Padding(
       padding: const EdgeInsets.only(top: 10),
       child: TextField(
         controller: c,
         obscureText: obscure,
         keyboardType: type,
+        maxLines: obscure ? 1 : lines,
         decoration: InputDecoration(labelText: label, hintText: hint, helperText: helper, helperMaxLines: 2),
       ),
     );
@@ -898,6 +936,89 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _field(_twilioSidCtrl, _twilioSet ? 'Twilio SID — ${AppI18n.t('saved', 'محفوظ')}' : 'Twilio Account SID'),
               _field(_twilioTokenCtrl, 'Twilio Auth Token', obscure: true),
               _field(_twilioNumCtrl, AppI18n.t('Twilio phone number', 'رقم Twilio'), type: TextInputType.phone),
+            ],
+          ),
+          _section(
+            icon: Icons.phone_missed_outlined,
+            title: AppI18n.t('Missed calls', 'المكالمات الفائتة'),
+            subtitle: _arEnabled
+                ? (_arAccessibility
+                    ? AppI18n.t('Auto-reply on', 'الرد التلقائي مفعل')
+                    : AppI18n.t('On — needs accessibility access', 'مفعل — يحتاج صلاحية إمكانية الوصول'))
+                : AppI18n.t('Off', 'متوقف'),
+            ok: _arEnabled && _arAccessibility && _arCallLog,
+            children: [
+              _switch(
+                AppI18n.t('Reply to missed calls automatically', 'الرد تلقائياً على المكالمات الفائتة'),
+                AppI18n.t(
+                  'Sends your message on WhatsApp, or SMS if the caller has no WhatsApp. One reply per missed call. '
+                      'Business and toll-free numbers (800, 900, 920…) never get a reply.',
+                  'يرسل رسالتك على واتساب، أو SMS إذا لم يكن لدى المتصل واتساب. رد واحد لكل مكالمة فائتة. '
+                      'الأرقام التجارية والمجانية (800، 900، 920…) لا يُرد عليها أبداً.',
+                ),
+                _arEnabled,
+                _onAutoReplyToggled,
+              ),
+              _field(_arMessageCtrl, AppI18n.t('Reply message', 'نص الرد'), lines: 3),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(_arAccessibility ? Icons.check_circle : Icons.error_outline,
+                    color: _arAccessibility ? const Color(0xFF2E7D32) : const Color(0xFFEF6C00)),
+                title: Text(AppI18n.t('Automatic WhatsApp sending (accessibility)', 'إرسال واتساب تلقائي (إمكانية الوصول)')),
+                subtitle: Text(AppI18n.t(
+                  'Turn on "Personaa missed-call reply". If blocked: App info → ⋮ → Allow restricted settings. '
+                      'Without it you get a "tap to send" notification instead.',
+                  'فعّل "Personaa missed-call reply". إذا كان محظوراً: معلومات التطبيق ← ⋮ ← السماح بالإعدادات المقيدة. '
+                      'بدونه يصلك إشعار "اضغط للإرسال" بدلاً من ذلك.',
+                )),
+                trailing: TextButton(
+                  onPressed: () async {
+                    await widget.device.openAccessibilitySettings();
+                  },
+                  child: Text(AppI18n.t('Open', 'فتح')),
+                ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(_arCallLog ? Icons.check_circle : Icons.error_outline,
+                    color: _arCallLog ? const Color(0xFF2E7D32) : const Color(0xFFEF6C00)),
+                title: Text(AppI18n.t('Call log access (to detect missed calls)', 'الوصول لسجل المكالمات (لاكتشاف الفائتة)')),
+                trailing: TextButton(
+                  onPressed: _arCallLog
+                      ? null
+                      : () async {
+                          await widget.device.requestAutoReplyPermissions();
+                          await widget.device.setAutoReplyConfig(enabled: _arEnabled, message: _arMessageCtrl.text);
+                          await _load();
+                        },
+                  child: Text(_arCallLog ? AppI18n.t('On', 'مفعل') : AppI18n.t('Allow', 'سماح')),
+                ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(_arSms ? Icons.check_circle : Icons.info_outline,
+                    color: _arSms ? const Color(0xFF2E7D32) : cs.outline),
+                title: Text(AppI18n.t('SMS (for callers without WhatsApp)', 'الرسائل النصية (لمن ليس لديه واتساب)')),
+                subtitle: _arWhatsapp
+                    ? null
+                    : Text(AppI18n.t('WhatsApp is not installed: SMS is used.', 'واتساب غير مثبت: سيتم استخدام SMS.')),
+                trailing: TextButton(
+                  onPressed: _arSms
+                      ? null
+                      : () async {
+                          await widget.device.requestAutoReplyPermissions();
+                          await _load();
+                        },
+                  child: Text(_arSms ? AppI18n.t('On', 'مفعل') : AppI18n.t('Allow', 'سماح')),
+                ),
+              ),
+              Text(
+                AppI18n.t(
+                  'WhatsApp can only be driven while the phone is unlocked: replies to calls missed while locked go out right after you unlock.',
+                  'لا يمكن التحكم بواتساب والهاتف مقفل: الردود على المكالمات الفائتة أثناء القفل تُرسل فور فتح الهاتف.',
+                ),
+                style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+              ),
             ],
           ),
           _section(

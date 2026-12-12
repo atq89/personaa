@@ -36,6 +36,10 @@ import urllib.request
 import wave
 from xml.sax.saxutils import escape as xml_escape
 
+# Live tools for the agent (date/time, weather, places, routes, web) with outbound masking.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import agent_tools  # noqa: E402
+
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PA_PORT", "8787"))
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
@@ -221,11 +225,11 @@ def _pick_ollama_model() -> str:
 _NO_THINK_UNSUPPORTED: set[str] = set()
 
 
-def ollama_chat(prompt: str, timeout: int = 55) -> str | None:
+def ollama_chat(prompt: str, timeout: int = 55, messages: list[dict[str, str]] | None = None) -> str | None:
     model = _pick_ollama_model()
     body: dict[str, Any] = {
         "model": model,
-        "messages": [{"role": "user", "content": prompt}],
+        "messages": messages if messages else [{"role": "user", "content": prompt}],
         "stream": False,
         # Ollama's default 2-4k context silently cuts long prompts (and their
         # instructions); 8k fits the assistant context comfortably.
@@ -262,7 +266,9 @@ def ollama_chat(prompt: str, timeout: int = 55) -> str | None:
     return None
 
 
-def ollama_chat_unlocked(st: dict[str, Any], prompt: str, timeout: int = 55) -> str | None:
+def ollama_chat_unlocked(
+    st: dict[str, Any], prompt: str, timeout: int = 55, messages: list[dict[str, str]] | None = None
+) -> str | None:
     """Runs the (slow) LLM call WITHOUT holding STATE_LOCK.
 
     Caller must hold STATE_LOCK. Pending changes in `st` are saved first; after
@@ -272,7 +278,7 @@ def ollama_chat_unlocked(st: dict[str, Any], prompt: str, timeout: int = 55) -> 
     _save_state(st)
     STATE_LOCK.release()
     try:
-        return ollama_chat(prompt, timeout)
+        return ollama_chat(prompt, timeout, messages)
     finally:
         STATE_LOCK.acquire()
         fresh = _load_state()
@@ -654,6 +660,146 @@ def _remember_skipped(st: dict[str, Any], ext_ids: list[str]) -> None:
         del lst[: len(lst) - 3000]
 
 
+# ---------------------------------------------------------------------------
+# Message classification rules (marketing / automated / commercial numbers).
+# Mirrored in lib/services/message_rules.dart - keep both in sync.
+# ---------------------------------------------------------------------------
+_PRIORITY_RANK = {"not_important": 0, "attention": 1, "action_needed": 2, "critical": 3}
+_COUNTRY_CODES = ("966", "971", "965", "974", "973", "968", "962", "20", "44", "1")
+_TOLL_PREFIXES = ("800", "900", "920", "921", "888", "877", "866", "855", "844", "833")
+
+_NOREPLY_RE = re.compile(r"(?:^|[._\-+])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|donotreply|mailer[-_.]?daemon|bounce[s]?)(?:[._\-+@]|$)", re.I)
+_MKT_LOCAL_RE = re.compile(
+    r"(?:^|[._\-+])(?:newsletters?|news|marketing|promo|promos|promotions?|offers?|deals?|campaigns?|mailer|mailing|"
+    r"digest|rewards?|loyalty|sales|store|shop|survey|surveys|weekly|daily|updates?|hello|team|info|events?|webinars?)(?:[._\-+@]|$)",
+    re.I,
+)
+_MKT_DOMAIN_RE = re.compile(r"@(?:e|em|email|emails|mail|mkt|marketing|news|newsletter|newsletters|promo|offers|go|click|campaign|send)\.", re.I)
+_MKT_STRONG = [
+    "unsubscribe", "opt out of", "opt-out", "manage your preferences", "manage preferences", "email preferences",
+    "view in browser", "view this email in", "view online", "you are receiving this", "you're receiving this",
+    "update your preferences", "إلغاء الاشتراك", "الغاء الاشتراك", "لإلغاء الاشتراك", "لالغاء الاشتراك", "إلغاء اشتراكك",
+]
+_MKT_WEAK = [
+    "% off", "save up to", "sale", "limited time", "limited offer", "exclusive offer", "special offer", "discount",
+    "coupon", "promo code", "voucher", "free shipping", "shop now", "buy now", "order now", "book now", "get yours",
+    "don't miss", "last chance", "ends today", "ends tonight", "ends soon", "flash sale", "black friday", "cyber monday",
+    "new arrivals", "best deals", "deal of the", "giveaway", "free trial", "upgrade now", "claim your", "newsletter",
+    "webinar", "register now", "bundle", "exclusive", "% خصم", "خصم", "خصومات", "تخفيضات", "عرض خاص", "عروض",
+    "عرض محدود", "كوبون", "قسيمة", "تسوق الآن", "اشتري الآن", "احجز الآن", "لفترة محدودة", "هدية", "مجاناً", "مجانا",
+    "سحب", "اشترك الآن", "سجل الآن", "نشرة",
+]
+_AUTO_PHRASES = [
+    "do not reply to this", "don't reply to this", "do not respond to this", "this is an automated", "automatically generated",
+    "auto-generated", "this mailbox is not monitored", "unmonitored", "رسالة تلقائية", "لا ترد على هذه", "هذا بريد آلي",
+]
+_AUTO_IMPORTANT = [
+    "security alert", "suspicious", "new sign-in", "new login", "sign-in attempt", "password reset", "password was changed",
+    "verification code", "one-time", "one time password", "otp", "payment failed", "payment declined", "payment unsuccessful",
+    "overdue", "past due", "bill is due", "invoice due", "invitation:", "invited you", "meeting request", "تنبيه أمني",
+    "رمز التحقق", "كلمة المرور", "فشل", "متأخر", "مستحق", "دعوة",
+]
+_URGENT_WORDS = ["urgent", "asap", "immediately", "emergency", "right now", "as soon as possible", "عاجل", "طارئ", "فوراً", "فورا", "مستعجل", "حالاً"]
+_INCIDENT_WORDS = [
+    "outage", "server down", "is down", "are down", "production down", "data loss", "breach", "hacked", "fire ", "accident",
+    "hospital", "injured", "critical failure", "عطل", "حادث", "حريق", "اختراق", "توقف النظام", "إصابة", "طارئ",
+]
+_ASK_WORDS = [
+    "please", "can you", "could you", "would you", "need you", "i need", "let me know", "confirm", "approve", "sign ",
+    "deadline", "by tomorrow", "by today", "by end of", "waiting for", "kindly", "meeting", "schedule", "appointment",
+    "هل يمكن", "هل تستطيع", "أرجو", "ارجو", "يرجى", "مطلوب", "تأكيد", "اعتماد", "موعد", "اجتماع", "بحاجة",
+]
+
+
+def _is_sender_id(raw: str) -> bool:
+    """Brand-style alphanumeric SMS sender ID such as 'ALRAJHI' or 'STC-PAY' (not a person's name)."""
+    t = (raw or "").strip()
+    return bool(re.fullmatch(r"[A-Z0-9][A-Z0-9 _.\-]{2,14}", t)) and len(re.findall(r"[A-Z]", t)) >= 3
+
+
+def _is_commercial_number(raw: str) -> bool:
+    """True for toll-free / business / short-code numbers (800, 900, 920 ...) and brand sender IDs."""
+    s = (raw or "").strip()
+    if not s:
+        return False
+    digits = re.sub(r"\D", "", s)
+    if len(digits) < 3:
+        return _is_sender_id(s)
+    if re.search(r"[A-Za-z]{3,}", s) and len(digits) < 7:
+        return _is_sender_id(s)
+    if len(digits) <= 6:
+        return True
+    d = digits[2:] if digits.startswith("00") else digits
+    for cc in _COUNTRY_CODES:
+        if d.startswith(cc) and len(d) > len(cc) + 6:
+            d = d[len(cc):]
+            break
+    d = d.lstrip("0")
+    return d.startswith(_TOLL_PREFIXES) and 8 <= len(d) <= 10
+
+
+def _has_any(text_l: str, words: list[str]) -> bool:
+    return any(w in text_l for w in words)
+
+
+def _classify_message(
+    chan: str, sname: str, saddr: str, subj: str, text: str, bulk: bool = False, labels: Any = ()
+) -> dict[str, Any]:
+    """Rule-based triage. kind: marketing | commercial | automated | automated_important | human."""
+    chan_l = (chan or "").lower()
+    low = f"{subj}\n{text}".lower()
+    addr = (saddr or "").lower()
+    if not re.search(r"[\w.+\-]+@[\w\-]+\.", addr):
+        m = re.search(r"[\w.+\-']+@[\w\-]+(?:\.[\w\-]+)+", sname or "")
+        addr = m.group(0).lower() if m else addr
+    lbl = {str(x).upper() for x in (labels or ())}
+
+    if chan_l in ("sms", "whatsapp", "call", "voice_note", "telegram"):
+        for src in (saddr, sname):
+            src = (src or "").strip()
+            if src and _is_commercial_number(src):
+                if _has_any(low, _AUTO_IMPORTANT):
+                    kind = "automated_important"
+                elif _is_sender_id(src):
+                    kind = "automated"
+                else:
+                    kind = "commercial"
+                return {"kind": kind, "urgent": False, "incident": False, "ask": False}
+
+    score = 0
+    if bulk:
+        score += 3
+    if "CATEGORY_PROMOTIONS" in lbl:
+        score += 4
+    if lbl & {"CATEGORY_SOCIAL", "CATEGORY_FORUMS"}:
+        score += 3
+    local = addr.split("@")[0] if "@" in addr else ""
+    if local and _MKT_LOCAL_RE.search(local):
+        score += 2
+    if addr and _MKT_DOMAIN_RE.search(addr):
+        score += 1
+    if _has_any(low, _MKT_STRONG):
+        score += 2
+    score += min(3, sum(1 for w in _MKT_WEAK if w in low))
+    if "CATEGORY_UPDATES" in lbl:
+        score += 1
+
+    if score >= 3:
+        return {"kind": "marketing", "urgent": False, "incident": False, "ask": False}
+
+    automated = bool(addr and _NOREPLY_RE.search(addr)) or _has_any(low, _AUTO_PHRASES) or bool(lbl & {"CATEGORY_UPDATES"})
+    if automated:
+        kind = "automated_important" if _has_any(low, _AUTO_IMPORTANT) else "automated"
+        return {"kind": kind, "urgent": False, "incident": False, "ask": False}
+
+    return {
+        "kind": "human",
+        "urgent": _has_any(low, _URGENT_WORDS),
+        "incident": _has_any(low, _INCIDENT_WORDS),
+        "ask": "?" in low or "؟" in low or _has_any(low, _ASK_WORDS),
+    }
+
+
 def _ingest_message_locked(
     st: dict[str, Any],
     *,
@@ -666,6 +812,8 @@ def _ingest_message_locked(
     to_header: str = "",
     cc_header: str = "",
     use_ai: bool = True,
+    bulk: bool = False,
+    labels: Any = (),
 ) -> dict[str, Any]:
     skey = _sender_key(sname, saddr)
     if skey and skey in _ignored_keys(st):
@@ -697,6 +845,11 @@ def _ingest_message_locked(
     found = _find_dupe()
     if found is not None:
         return found
+
+    rules = _classify_message(chan, sname, saddr, subj, text, bulk, labels)
+    kind = str(rules["kind"])
+    if kind != "human":
+        use_ai = False  # marketing / automated / commercial: no need to spend an LLM call
 
     prof = st["profile"]
     owner = str(prof.get("name", "User"))
@@ -731,10 +884,15 @@ def _ingest_message_locked(
         f"Available calendar slots (next days, local time): {json.dumps(slots[:8])}\n\n"
         "Rules:\n"
         f"1. If addressed primarily to other recipients or {owner} is only CC'd without a direct ask, set action_required: false and priority: not_important.\n"
-        "2. priority must be one of: critical, action_needed, attention, not_important.\n"
+        "2. priority must be one of: critical = a real emergency, outage, safety issue or deadline within hours that needs action now; "
+        "action_needed = a real person asks you to do, decide, approve or answer something specific; "
+        "attention = useful information from a real person or an important account notice (security, payment, appointment) that needs no reply; "
+        "not_important = marketing, promotions, newsletters, social or app notifications, routine receipts, bulk mail, CC/FYI. "
+        "Marketing and promotional mail is NEVER attention or higher, even when it says urgent or limited time.\n"
         "3. If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if asking to meet without picking a time, offer 2-3 available slots in suggested_reply.\n"
         "4. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options.\n"
-        f"5. {lang_rule} Never write generic filler.\n\n"
+        f"5. {lang_rule} Never write generic filler.\n"
+        f"6. {agent_tools.WRITING_GUIDE}\n\n"
         'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
         '"priority":"critical|action_needed|attention|not_important",'
         '"chosen_slot_iso":"","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
@@ -744,9 +902,16 @@ def _ingest_message_locked(
     if found is not None:
         return found
     parsed_ai = _extract_json(ai_raw) or {}
-    priority = str(parsed_ai.get("priority") or "attention")
-    if priority not in ("critical", "action_needed", "attention", "not_important"):
-        priority = "action_needed"
+    priority = str(parsed_ai.get("priority") or "").strip()
+    if priority not in _PRIORITY_RANK:
+        # No usable AI answer (backlog import, AI offline, bad JSON): triage by rules
+        # instead of marking everything "attention".
+        if rules.get("incident"):
+            priority = "critical"
+        elif rules.get("urgent") or rules.get("ask"):
+            priority = "action_needed"
+        else:
+            priority = "attention"
     raw_action = parsed_ai.get("action_required", priority in ("critical", "action_needed"))
     action_req = raw_action is True or str(raw_action).strip().lower() in ("true", "1", "yes")
     analysis = str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}")
@@ -760,7 +925,26 @@ def _ingest_message_locked(
     needs_summary = str(parsed_ai.get("needs_summary") or text[:140])
     chosen_slot = str(parsed_ai.get("chosen_slot_iso") or "").strip()
 
-    if addressed_other:
+    if kind in ("marketing", "commercial", "automated", "automated_important"):
+        action_req = False
+        reply = ""  # nothing to answer: do not respond
+        intent = "info_delivered"
+        priority = "attention" if kind == "automated_important" else "not_important"
+        label_en = {
+            "marketing": "Marketing / promotional message",
+            "commercial": "Business or toll-free number",
+            "automated": "Automated notification",
+            "automated_important": "Automated notice worth a look (security, payment, code or invitation)",
+        }[kind]
+        label_ar = {
+            "marketing": "رسالة تسويقية / دعائية",
+            "commercial": "رقم تجاري أو مجاني",
+            "automated": "إشعار آلي",
+            "automated_important": "إشعار آلي يستحق النظر (أمان أو دفع أو رمز أو دعوة)",
+        }[kind]
+        analysis = f"{label_ar} — لا حاجة للرد." if is_msg_ar else f"{label_en} — no reply needed."
+        needs_summary = (subj or text[:140])[:140]
+    elif addressed_other:
         action_req = False
         priority = "not_important"
         analysis = f"Not addressed directly to {owner} (CC or for another recipient) — FYI only. {analysis}"
@@ -787,6 +971,16 @@ def _ingest_message_locked(
         "needs_summary": needs_summary,
         "transcript": "",
     }
+    if kind == "human":
+        # The sender asks for a presentation / spreadsheet / report: offer ready prompts for Claude and Gemini.
+        doc_kind = agent_tools.detect_doc_request(f"{subj}\n{text}")
+        if doc_kind:
+            doc_topic, _ = agent_tools.mask_outbound(
+                (subj or text[:160]).strip(),
+                agent_tools.split_terms(prof.get("confidential_terms", "")),
+                [owner, clean_person],
+            )
+            row["doc_prompts"] = agent_tools.build_doc_prompts(doc_kind, doc_topic, is_msg_ar)
     st["messages"].append(row)
     _record_lifestyle_signal(st, contact_name=sname, topic=f"{chan}:{intent}")
     return row
@@ -929,6 +1123,8 @@ def _imap_collect(
                     "text": body_text[:4000],
                     "to_h": _decode_mime_header(msg.get("To")),
                     "cc_h": _decode_mime_header(msg.get("Cc")),
+                    "bulk": bool(msg.get("List-Unsubscribe") or msg.get("List-Id"))
+                    or str(msg.get("Precedence", "")).strip().lower() in ("bulk", "list", "junk"),
                 })
         return rows, len(ids), len(todo) - len(rows)
 
@@ -952,6 +1148,8 @@ def _ingest_email_batch_locked(st: dict[str, Any], rows: list[dict[str, Any]], t
             to_header=r["to_h"],
             cc_header=r["cc_h"],
             use_ai=use_ai,
+            bulk=bool(r.get("bulk")),
+            labels=r.get("labels") or (),
         )
         if row.get("ignored"):
             skipped.append(r["ext_id"])
@@ -1029,15 +1227,21 @@ def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float
         try:
             detail = _gmail_get(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}"
-                "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc",
+                "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc"
+                "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Id&metadataHeaders=Precedence",
                 token,
                 15,
             )
         except Exception:
             return None
         frm, subj, to_h, cc_h = "Unknown", "(No subject)", "", ""
+        bulk = False
         for h in (detail.get("payload") or {}).get("headers") or []:
             hn = str(h.get("name", "")).lower()
+            if hn in ("list-unsubscribe", "list-id") or (
+                hn == "precedence" and str(h.get("value", "")).strip().lower() in ("bulk", "list", "junk")
+            ):
+                bulk = True
             if hn == "from":
                 frm = str(h.get("value", frm))
             elif hn == "subject":
@@ -1049,6 +1253,7 @@ def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float
         return {
             "ext_id": mid, "msg_id": "", "frm": frm, "frm_addr": frm, "subj": subj,
             "text": str(detail.get("snippet") or subj), "to_h": to_h, "cc_h": cc_h,
+            "bulk": bulk, "labels": detail.get("labelIds") or [],
         }
 
     rows: list[dict[str, Any]] = []
@@ -1690,67 +1895,95 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 if body.get("device_action"):
                     action_taken += f"{body['device_action']}\n"
 
-                wants_tracks = any(w in q_lower for w in ("walk", "walking", "run", "running", "jog", "track", "park", "trail", "مشي", "جري", "مضمار", "حديقة"))
-                wants_poi = wants_tracks or any(w in q_lower for w in ("nearby", "near", "around", "place", "places", "mosque", "restaurant", "cafe", "pharmacy", "hospital", "gym", "قريب", "أماكن", "مسجد", "مطعم", "نادي"))
+                # --- live tools (date/time, weather, places, routes, web) -------------------------
+                # Network work runs with STATE_LOCK released; everything sent online is masked first.
+                ar_q = agent_tools.is_arabic(query)
+                hist_raw = body.get("history") if isinstance(body.get("history"), list) else []
+                history_msgs: list[dict[str, str]] = []
+                for h in hist_raw[-8:]:
+                    if isinstance(h, dict) and str(h.get("text", "")).strip():
+                        role = "user" if h.get("role") == "user" else "assistant"
+                        history_msgs.append({"role": role, "content": str(h["text"])[:700]})
+                if history_msgs and history_msgs[-1]["role"] == "user" and history_msgs[-1]["content"].strip() == query.strip()[:700]:
+                    history_msgs.pop()  # the app already included the current question
+                conf_terms = agent_tools.split_terms(prof.get("confidential_terms", ""))
+                known_names = [str(c.get("name", "")) for c in (body.get("phone_contacts") or []) if isinstance(c, dict)]
+                masking_on = bool(prof.get("pii_masking_enabled", 1))
+                style = str(prof.get("assistant_style", "mate"))
+                tool_run = _run_unlocked(
+                    st, agent_tools.gather, query, cur_lat, cur_lon, city, owner, conf_terms, known_names, ar_q, masking_on,
+                )
+                prof = st["profile"]
+                it = tool_run.intents
 
-                with ThreadPoolExecutor(max_workers=3) as pool:
-                    fut_w = pool.submit(_fetch_weather, cur_lat, cur_lon, city)
-                    fut_p = pool.submit(_fetch_prayers, city, country, cur_lat, cur_lon)
-                    fut_n = pool.submit(_fetch_nearby_places, cur_lat, cur_lon, wants_tracks) if wants_poi else None
-                    weather = fut_w.result()
-                    prayers = fut_p.result()
-                    nearby = fut_n.result() if fut_n else []
+                # Short date/time questions are answered instantly and exactly, without the LLM.
+                if agent_tools.is_pure_datetime(tool_run, query):
+                    resp_payload = {"reply": f"{action_taken}{agent_tools.direct_answer(tool_run, ar_q)}".strip()}
+                    if created_reminder:
+                        resp_payload["reminder"] = created_reminder
+                    self._send_json(200, resp_payload)
+                    return
 
                 ctx: dict[str, Any] = {
-                    "owner": {
-                        "name": owner,
-                        "email": prof.get("email", ""),
-                        "phone": prof.get("phone", ""),
-                        "style": prof.get("assistant_style", "mate"),
-                        "sleep_hours": f"{prof.get('sleep_start', '23:00')} - {prof.get('sleep_end', '07:00')}",
-                    },
                     "current_time": datetime.now().strftime("%Y-%m-%d %H:%M (%A)"),
-                    "location": {
-                        "city": city,
-                        "country": country,
-                        "lat": cur_lat,
-                        "lon": cur_lon,
-                        "gps_from_phone": body.get("lat") is not None,
-                    },
-                    "weather": weather,
-                    "prayer_times": prayers,
-                    "free_appointment_slots": _find_free_slots(st, days=2)[:8],
-                    "unread_messages": [_slim_message(m) for m in st["messages"] if m.get("status") == "unread"][-15:],
-                    "recent_messages": [_slim_message(m) for m in st["messages"][-8:]],
-                    "calls": [_slim_call(c) for c in st["calls"][-10:]],
-                    "appointments": [
-                        a for a in sorted(st["appointments"], key=lambda a: str(a.get("start_iso", "")))
-                        if str(a.get("end_iso", "")) >= datetime.now().strftime("%Y-%m-%dT%H:%M")
-                    ][:15],
-                    "reminders": st.get("reminders", [])[-15:],
-                    "goals": [
-                        {k: g.get(k) for k in ("title", "category", "priority", "horizon", "progress_pct", "target_date", "reminder_hhmm", "status")}
-                        for g in st["goals"]
-                    ],
-                    "goal_alignment": _judge_goal_alignment(st, query),
-                    "lifestyle_memory": st.get("lifestyle_memory", {}),
+                    "owner": {"name": owner, "style": style, "sleep_hours": f"{prof.get('sleep_start', '23:00')} - {prof.get('sleep_end', '07:00')}"},
+                    "location": {"city": city, "country": country, "gps_from_phone": body.get("lat") is not None},
                 }
-                if nearby:
-                    ctx["nearby_places"] = nearby
+                ctx.update(tool_run.data)
+                upcoming = [
+                    a for a in sorted(st["appointments"], key=lambda a: str(a.get("start_iso", "")))
+                    if str(a.get("end_iso", "")) >= datetime.now().strftime("%Y-%m-%dT%H:%M")
+                ]
+                unread = [m for m in st["messages"] if m.get("status") == "unread"]
+                if it["personal"] or it["briefing"]:
+                    ctx.update({
+                        "free_appointment_slots": _find_free_slots(st, days=2)[:8],
+                        "unread_messages": [_slim_message(m) for m in unread][-12:],
+                        "recent_messages": [_slim_message(m) for m in st["messages"][-6:]],
+                        "calls": [_slim_call(c) for c in st["calls"][-8:]],
+                        "appointments": upcoming[:12],
+                        "reminders": st.get("reminders", [])[-12:],
+                        "goals": [
+                            {k: g.get(k) for k in ("title", "category", "priority", "horizon", "progress_pct", "target_date", "reminder_hhmm", "status")}
+                            for g in st["goals"]
+                        ],
+                        "goal_alignment": _judge_goal_alignment(st, query),
+                        "lifestyle_memory": st.get("lifestyle_memory", {}),
+                    })
+                else:
+                    # Light context keeps chat fast and the prompt short; full data loads when asked.
+                    ctx["overview"] = {
+                        "unread_messages": len(unread),
+                        "next_appointments": [{"title": a.get("title"), "start": a.get("start_iso")} for a in upcoming[:3]],
+                        "active_goals": [g.get("title") for g in st["goals"] if g.get("status", "active") == "active"][:5],
+                    }
                 if body.get("smart_devices"):
                     ctx["smart_devices"] = body["smart_devices"]
                 if body.get("phone_contacts"):
                     ctx["phone_contacts"] = body["phone_contacts"]
-
-                reply = ollama_chat_unlocked(
-                    st,
-                    f"You are Personaa ({prof.get('assistant_style', 'mate')}), {owner}'s full private AI assistant running locally via Ollama.\n"
-                    f"You DO have full live access to location, weather, prayer_times, nearby_places, messages, emails, calls, calendar appointments, reminders, goals, lifestyle_memory, contacts, and smart_devices inside the JSON below—use them directly and NEVER say you lack access.\n"
-                    f"Respect goal priority levels (critical > serious > good_to_do > fun) and message priorities (critical > action_needed > attention > not_important).\n"
-                    f"Live data: {json.dumps(ctx, ensure_ascii=False)}\n\n"
-                    f"User request: {query}\nAnswer concretely and briefly in the user's language (Arabic or English).",
-                    timeout=80,
-                ) or "Ollama did not respond. Make sure `ollama serve` is running on your PC."
+                ctx_json = json.dumps(ctx, ensure_ascii=False)
+                if len(ctx_json) > 11000:  # stay inside the model's 8k-token window
+                    for key in ("recent_messages", "calls", "lifestyle_memory", "unread_messages", "reminders"):
+                        ctx.pop(key, None)
+                        ctx_json = json.dumps(ctx, ensure_ascii=False)
+                        if len(ctx_json) <= 11000:
+                            break
+                messages = (
+                    [{"role": "system", "content": agent_tools.system_prompt(owner, style, ar_q)}]
+                    + history_msgs
+                    + [{"role": "user", "content": f"LIVE DATA (JSON):\n{ctx_json}\n\nMY REQUEST: {query}"}]
+                )
+                reply = ollama_chat_unlocked(st, "", timeout=80, messages=messages)
+                if not reply:
+                    fallback = agent_tools.direct_answer(tool_run, ar_q)
+                    reply = (
+                        (fallback + "\n\n" if fallback else "")
+                        + ("(المساعد المحلي Ollama لا يستجيب؛ شغّل `ollama serve` على الكمبيوتر.)" if ar_q else "(The local AI, Ollama, is not responding: run `ollama serve` on your PC.)")
+                    )
+                if tool_run.notes and (it["web"] or it["wiki"]):
+                    reply += "\n\n🔎 " + ("; ".join(tool_run.notes))
+                if tool_run.prompts:
+                    reply += agent_tools.format_prompts(tool_run.prompts)
                 resp_payload: dict[str, Any] = {"reply": f"{action_taken}{reply}".strip()}
                 if created_reminder:
                     resp_payload["reminder"] = created_reminder

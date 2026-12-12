@@ -449,6 +449,7 @@ class ApiClient {
     double? lat,
     double? lon,
     DeviceBridge? device,
+    List<Map<String, String>> history = const [],
   }) async {
     if (isStandalone) return local.askAgent(query, lat: lat, lon: lon);
     final qLower = query.toLowerCase();
@@ -491,6 +492,10 @@ class ApiClient {
             'query': query,
             'lat': ?lat,
             'lon': ?lon,
+            if (history.isNotEmpty)
+              'history': [
+                for (final h in history) {'role': h['role'] ?? 'user', 'text': h['text'] ?? ''},
+              ],
             'profile_hint': {
               'name': prof.name,
               'email': prof.email,

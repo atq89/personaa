@@ -1,9 +1,11 @@
 import 'package:material_ui/material_ui.dart';
+import '../services/agent_prompts.dart';
 import '../services/api_client.dart';
 import '../services/app_i18n.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
+import '../widgets/prompt_buttons.dart';
 import '../widgets/ui_kit.dart';
 
 class AgentScreen extends StatefulWidget {
@@ -63,6 +65,8 @@ class _AgentScreenState extends State<AgentScreen> {
           'مضامير مشي قريبة مني',
           'ما حالة الطقس اليوم؟',
           'ما هي أوقات الصلاة اليوم؟',
+          'أقرب صيدلية مفتوحة',
+          'اعمل لي عرض بوربوينت عن الأمن السيبراني',
         ]
       : const [
           'Set a new goal',
@@ -74,6 +78,8 @@ class _AgentScreenState extends State<AgentScreen> {
           'Walking & running tracks near me',
           'What is the weather today?',
           'What are today\'s prayer times?',
+          'Nearest open pharmacy',
+          'Make me a PowerPoint on cybersecurity basics',
         ];
 
   Future<String?> _tryLocalDeviceCommand(String trimmed) {
@@ -181,15 +187,26 @@ class _AgentScreenState extends State<AgentScreen> {
         return;
       }
       final coords = await widget.device?.getCurrentCoordinates();
-      final reply = await widget.api.askAgent(
+      // The last turns (without the question just asked) let the assistant follow a conversation.
+      final prior = _history.length > 1
+          ? _history.sublist(_history.length > 9 ? _history.length - 9 : 0, _history.length - 1)
+          : const <Map<String, String>>[];
+      final rawReply = await widget.api.askAgent(
         trimmed,
         lat: coords?.lat,
         lon: coords?.lon,
         device: widget.device,
+        history: prior,
       );
+      final parsed = AgentPrompt.split(rawReply);
+      final reply = parsed.text;
       if (!mounted) return;
       setState(() {
-        _history.add({'role': 'assistant', 'text': reply});
+        _history.add({
+          'role': 'assistant',
+          'text': reply,
+          if (parsed.prompts.isNotEmpty) 'prompts': AgentPrompt.encodeList(parsed.prompts),
+        });
         _sending = false;
       });
       if (_voiceOn) {
@@ -224,8 +241,8 @@ class _AgentScreenState extends State<AgentScreen> {
                       icon: Icons.auto_awesome,
                       title: AppI18n.t('How can I help?', 'كيف أقدر أساعدك؟'),
                       message: AppI18n.t(
-                        'Ask about your messages, calls, calendar, goals, weather or prayer times — or tap a suggestion.',
-                        'اسأل عن رسائلك ومكالماتك وتقويمك وأهدافك والطقس وأوقات الصلاة — أو اختر اقتراحاً.',
+                        'Ask about your messages, calls, calendar and goals — or the date, weather, places, directions and the web. I can also write the prompt for Claude or Gemini to build a PowerPoint, PDF, Excel or Word file.',
+                        'اسأل عن رسائلك ومكالماتك وتقويمك وأهدافك — أو التاريخ والطقس والأماكن والاتجاهات والإنترنت. وأكتب لك أيضاً البرومبت لـ Claude أو Gemini لإنشاء عرض PowerPoint أو PDF أو Excel أو Word.',
                       ),
                     ),
                     Wrap(
@@ -261,9 +278,15 @@ class _AgentScreenState extends State<AgentScreen> {
                             bottomEnd: Radius.circular(isUser ? 4 : 18),
                           ),
                         ),
-                        child: SelectableText(
-                          item['text'] ?? '',
-                          style: TextStyle(color: isUser ? cs.onPrimary : cs.onSurface),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            SelectableText(
+                              item['text'] ?? '',
+                              style: TextStyle(color: isUser ? cs.onPrimary : cs.onSurface),
+                            ),
+                            if (!isUser) PromptButtons(AgentPrompt.decodeList(item['prompts'])),
+                          ],
                         ),
                       ),
                     );

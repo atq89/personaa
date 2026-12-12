@@ -132,6 +132,8 @@ class AssistantMessage {
   final String needsSummary;
   final String transcript;
   final String priority;
+  /// Ready-made Claude/Gemini prompts when the sender asks for a document (PC mode).
+  final List<Map<String, String>> docPrompts;
 
   const AssistantMessage({
     required this.id,
@@ -149,6 +151,7 @@ class AssistantMessage {
     this.needsSummary = '',
     this.transcript = '',
     String? priority,
+    this.docPrompts = const [],
   }) : priority = priority ??
             (actionRequired
                 ? (intentType == 'problem_reported' ? 'critical' : 'action_needed')
@@ -179,6 +182,11 @@ class AssistantMessage {
       needsSummary: _s(json['needs_summary'], ''),
       transcript: _s(json['transcript'], ''),
       priority: computedPriority,
+      docPrompts: [
+        if (json['doc_prompts'] is List)
+          for (final e in json['doc_prompts'] as List)
+            if (e is Map) {for (final k in e.keys) k.toString(): (e[k] ?? '').toString()},
+      ],
     );
   }
 }
