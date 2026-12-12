@@ -285,7 +285,8 @@ class _CallDetailScreenState extends State<CallDetailScreen> {
   Future<void> _load() async {
     try {
       final r = await widget.api.fetchCallRecord(widget.id);
-      if (mounted) setState(() {
+      if (!mounted) return;
+      setState(() {
         _rec = r;
         _error = null;
       });

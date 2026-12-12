@@ -1,6 +1,7 @@
 import 'dart:io';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'api_client.dart';
@@ -41,7 +42,15 @@ class WakeWordBridge {
   static Future<void> pushConfig(ApiClient api) async {
     if (!available) return;
     final p = await SharedPreferences.getInstance();
+    // Last position the phone already knows (no new GPS fix, no prompt): lets spoken weather/places questions use it.
+    String loc = '';
+    try {
+      final pos = await Geolocator.getLastKnownPosition();
+      if (pos != null) loc = '${pos.latitude.toStringAsFixed(4)},${pos.longitude.toStringAsFixed(4)}';
+    } catch (_) {}
     await _call<bool>('wakeSetConfig', {
+      if (loc.isNotEmpty) 'loc': loc,
+      if (loc.isNotEmpty) 'loc_at': DateTime.now().millisecondsSinceEpoch,
       'mode': p.getString('wake_mode') ?? 'bundled',
       'locked': p.getString('wake_locked') ?? 'unlock',
       'kws_sens': p.getString('wake_sens') ?? 'normal',

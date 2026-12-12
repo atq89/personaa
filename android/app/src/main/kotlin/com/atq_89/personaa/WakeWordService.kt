@@ -18,6 +18,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.media.ToneGenerator
+import android.location.LocationManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -195,6 +196,11 @@ class WakeWordService : Service() {
         private const val CHANNEL = "pa_wake"
         private const val NOTIF_ID = 8801
         @Volatile private var instance: WakeWordService? = null
+
+        /** Live diagnostics for the Settings panel: mic level 0-100, last detection time, number of detections. */
+        @Volatile var micLevel = 0
+        @Volatile var lastWakeAt = 0L
+        @Volatile var wakeCount = 0
 
         fun isRunning() = instance != null
 
@@ -515,7 +521,9 @@ class WakeWordService : Service() {
         try {
             if (kws == null) {
                 val sens = cfg().getString("kws_sens", "normal") ?: "normal"
-                val thr = when (sens) { "high" -> 0.15f; "low" -> 0.4f; else -> 0.25f }
+                // Calibrated on synthetic voices: the old defaults (0.25 / 1.5) caught only about 1 in 5 clips.
+                val thr = when (sens) { "high" -> 0.02f; "low" -> 0.15f; else -> 0.05f }
+                val boost = when (sens) { "high" -> 3.0f; "low" -> 2.0f; else -> 2.5f }
                 val model = OnlineModelConfig(
                     transducer = OnlineTransducerModelConfig(
                         encoder = "kws/encoder.int8.onnx",
@@ -533,7 +541,7 @@ class WakeWordService : Service() {
                         modelConfig = model,
                         maxActivePaths = 4,
                         keywordsFile = "kws/keywords.txt",
-                        keywordsScore = 1.5f,
+                        keywordsScore = boost,
                         keywordsThreshold = thr,
                         numTrailingBlanks = 1,
                     ),
@@ -566,7 +574,13 @@ class WakeWordService : Service() {
                 while (kwsRun) {
                     val n = rec.read(pcm, 0, chunk)
                     if (n <= 0) { Thread.sleep(50); continue }
-                    for (i in 0 until n) f[i] = pcm[i] / 32768f
+                    var peak = 0
+                    for (i in 0 until n) {
+                        f[i] = pcm[i] / 32768f
+                        val a = if (pcm[i] < 0) -pcm[i].toInt() else pcm[i].toInt()
+                        if (a > peak) peak = a
+                    }
+                    micLevel = minOf(100, (peak * 100) / 8000)
                     stream.acceptWaveform(if (n == chunk) f else f.copyOf(n), rate)
                     while (spotter.isReady(stream)) {
                         spotter.decode(stream)
@@ -574,6 +588,8 @@ class WakeWordService : Service() {
                         if (r.keyword.isNotBlank()) {
                             spotter.reset(stream)
                             kwsRun = false
+                            lastWakeAt = System.currentTimeMillis()
+                            wakeCount += 1
                             main.post { onWake("") }
                             break
                         }
@@ -738,7 +754,9 @@ class WakeWordService : Service() {
                 conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
                 val token = cfg().getString("token", "") ?: ""
                 if (token.isNotEmpty()) conn.setRequestProperty("X-PA-Token", token)
-                conn.outputStream.use { it.write(JSONObject().put("query", query).toString().toByteArray(Charsets.UTF_8)) }
+                val payload = JSONObject().put("query", query)
+                currentLatLon()?.let { payload.put("lat", it.first).put("lon", it.second) }
+                conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
                 if (conn.responseCode !in 200..299) {
                     return t("The assistant server answered with an error.", "خادم المساعد أعاد خطأ.")
                 }
@@ -766,6 +784,33 @@ class WakeWordService : Service() {
             "On this phone I can read your summary by voice. For other questions, please open the app.",
             "على هذا الهاتف أقرأ لك الملخص بالصوت. للأسئلة الأخرى افتح التطبيق."
         )
+    }
+
+    /** Newest position the phone already knows (no new fix): the system's last known one, else the one the app saved. */
+    private fun currentLatLon(): Pair<Double, Double>? {
+        try {
+            val fine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            val coarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+            if (fine || coarse) {
+                val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+                var best: android.location.Location? = null
+                for (prov in lm.getProviders(true)) {
+                    @Suppress("MissingPermission")
+                    val l = try { lm.getLastKnownLocation(prov) } catch (_: SecurityException) { null } ?: continue
+                    if (best == null || l.time > best.time) best = l
+                }
+                if (best != null && System.currentTimeMillis() - best.time < 6 * 3600_000L) return Pair(best.latitude, best.longitude)
+            }
+        } catch (_: Throwable) {}
+        val saved = cfg().getString("loc", "") ?: ""
+        val at = cfg().getLong("loc_at", 0L)
+        if (saved.isNotEmpty() && System.currentTimeMillis() - at < 24 * 3600_000L) {
+            val parts = saved.split(",")
+            val la = parts.getOrNull(0)?.toDoubleOrNull()
+            val lo = parts.getOrNull(1)?.toDoubleOrNull()
+            if (la != null && lo != null) return Pair(la, lo)
+        }
+        return null
     }
 
     private fun cleanForSpeech(raw: String): String {

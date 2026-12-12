@@ -32,16 +32,25 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
   final _keyCtrl = TextEditingController();
   final _phraseCtrl = TextEditingController();
   Timer? _poll;
+  Timer? _live;
+  int _level = 0;
+  int _lastWakeAt = 0;
+  int _wakeCount = 0;
 
   @override
   void initState() {
     super.initState();
     _load();
+    // Refreshes the mic level bar while the built-in model is listening.
+    _live = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (_enabled && _running && _mode == 'bundled') _load();
+    });
   }
 
   @override
   void dispose() {
     _poll?.cancel();
+    _live?.cancel();
     _keyCtrl.dispose();
     _phraseCtrl.dispose();
     super.dispose();
@@ -60,6 +69,9 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
       _enabled = st['enabled'] == true;
       _running = st['running'] == true;
       _note = (st['note'] ?? '').toString();
+      _level = (st['level'] as num?)?.toInt() ?? 0;
+      _lastWakeAt = (st['lastWakeAt'] as num?)?.toInt() ?? 0;
+      _wakeCount = (st['wakeCount'] as num?)?.toInt() ?? 0;
       _hasProfile = st['hasProfile'] == true;
       _hasPpn = st['hasPpn'] == true;
       _enrollState = (st['enrollState'] ?? 'idle').toString();
@@ -125,6 +137,12 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
     await _load();
   }
 
+  String _clock(int ms) {
+    final d = DateTime.fromMillisecondsSinceEpoch(ms);
+    String two(int n) => n.toString().padLeft(2, '0');
+    return '${two(d.hour)}:${two(d.minute)}:${two(d.second)}';
+  }
+
   Widget _dropdown(String label, String value, Map<String, String> items, ValueChanged<String> onChanged) {
     return Padding(
       padding: const EdgeInsets.only(top: 10),
@@ -174,6 +192,25 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
                           ? AppI18n.t('Listens while the app is open.', 'يستمع أثناء فتح التطبيق.')
                           : AppI18n.t('Not running. Open the app once to restart it.', 'غير شغال. افتح التطبيق مرة لإعادة تشغيله.')),
               style: TextStyle(color: _running ? const Color(0xFF2E7D32) : const Color(0xFFEF6C00)),
+            ),
+          ),
+        if (_enabled && _running && _mode == 'bundled')
+          Padding(
+            padding: const EdgeInsets.only(bottom: 6),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                LinearProgressIndicator(value: _level / 100.0, minHeight: 6),
+                const SizedBox(height: 4),
+                Text(
+                  _lastWakeAt > 0
+                      ? AppI18n.t(
+                          'Mic level. Last wake word at ${_clock(_lastWakeAt)} ($_wakeCount since start).',
+                          'مستوى الميكروفون. آخر كلمة تنبيه ${_clock(_lastWakeAt)} ($_wakeCount منذ التشغيل).')
+                      : AppI18n.t('Mic level: say "Hi Persona" and watch the bar move.', 'مستوى الميكروفون: قل "هاي بيرسونا" وراقب الشريط.'),
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+              ],
             ),
           ),
         _dropdown(

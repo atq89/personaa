@@ -1,4 +1,4 @@
-/// Models for the call archive (transcripts, summaries and suggested actions kept on the PC).
+// Models for the call archive (transcripts, summaries and suggested actions kept on the PC).
 
 String _str(dynamic v, [String d = '']) => v == null ? d : v.toString();
 int _int(dynamic v, [int d = 0]) => v is num ? v.toInt() : int.tryParse(_str(v)) ?? d;
