@@ -7,7 +7,7 @@ import 'api_client.dart';
 import 'app_i18n.dart';
 
 /// Talks to the native "Hi Personaa" listener (WakeWordService.kt).
-/// Modes: speech (phone speech engine, default), porcupine (paid Picovoice key), app (only while open).
+/// Modes: bundled (free offline model inside the app, default), speech (phone speech engine), porcupine (paid Picovoice key), app (only while open).
 /// Locked: unlock (ask to unlock first, default), speak (answer anyway), verify (voice must match).
 class WakeWordBridge {
   static const MethodChannel _ch = MethodChannel('personal_assistant/notifications');
@@ -42,8 +42,9 @@ class WakeWordBridge {
     if (!available) return;
     final p = await SharedPreferences.getInstance();
     await _call<bool>('wakeSetConfig', {
-      'mode': p.getString('wake_mode') ?? 'speech',
+      'mode': p.getString('wake_mode') ?? 'bundled',
       'locked': p.getString('wake_locked') ?? 'unlock',
+      'kws_sens': p.getString('wake_sens') ?? 'normal',
       'pico_key': p.getString('wake_pico') ?? '',
       'custom_phrase': p.getString('wake_phrase') ?? '',
       'lang': AppI18n.isAr ? 'ar' : 'en',

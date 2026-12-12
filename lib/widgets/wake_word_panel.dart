@@ -20,7 +20,8 @@ class WakeWordPanel extends StatefulWidget {
 class _WakeWordPanelState extends State<WakeWordPanel> {
   bool _enabled = false;
   bool _running = false;
-  String _mode = 'speech';
+  String _mode = 'bundled';
+  String _sens = 'normal';
   String _locked = 'unlock';
   String _note = '';
   bool _hasProfile = false;
@@ -51,7 +52,8 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
     final st = await WakeWordBridge.status();
     if (!mounted) return;
     setState(() {
-      _mode = p.getString('wake_mode') ?? 'speech';
+      _mode = p.getString('wake_mode') ?? 'bundled';
+      _sens = p.getString('wake_sens') ?? 'normal';
       _locked = p.getString('wake_locked') ?? 'unlock';
       _keyCtrl.text = p.getString('wake_pico') ?? '';
       _phraseCtrl.text = p.getString('wake_phrase') ?? '';
@@ -69,6 +71,7 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
   Future<void> _save() async {
     final p = await SharedPreferences.getInstance();
     await p.setString('wake_mode', _mode);
+    await p.setString('wake_sens', _sens);
     await p.setString('wake_locked', _locked);
     await p.setString('wake_pico', _keyCtrl.text.trim());
     await p.setString('wake_phrase', _phraseCtrl.text.trim());
@@ -177,7 +180,8 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
           AppI18n.t('Wake word engine', 'محرك كلمة التنبيه'),
           _mode,
           {
-            'speech': AppI18n.t('Phone speech engine (default, no key)', 'محرك الكلام في الهاتف (افتراضي، بدون مفتاح)'),
+            'bundled': AppI18n.t('Built-in offline model (default, free, English phrase)', 'نموذج مدمج دون إنترنت (افتراضي، مجاني، عبارة إنجليزية)'),
+            'speech': AppI18n.t('Phone speech engine (no key, English or Arabic)', 'محرك الكلام في الهاتف (بدون مفتاح، إنجليزي أو عربي)'),
             'porcupine': AppI18n.t('Porcupine (low battery, paid key)', 'Porcupine (بطارية أقل، مفتاح مدفوع)'),
             'app': AppI18n.t('Only while the app is open', 'فقط أثناء فتح التطبيق'),
           },
@@ -186,6 +190,31 @@ class _WakeWordPanelState extends State<WakeWordPanel> {
             _changed();
           },
         ),
+        if (_mode == 'bundled') ...[
+          Padding(
+            padding: const EdgeInsets.only(top: 8),
+            child: Text(
+              AppI18n.t(
+                'Listens for "Hi / Hello / Hey Personaa" fully on the phone with no key or internet. English only: for an Arabic phrase use the phone speech engine. If it triggers too often or misses you, change the sensitivity.',
+                'يستمع لعبارة "Hi / Hello / Hey Personaa" بالكامل على الهاتف دون مفتاح أو إنترنت. إنجليزي فقط: للعبارة العربية استخدم محرك الكلام في الهاتف. إن كان يتفعّل كثيراً أو لا يلتقطك غيّر الحساسية.',
+              ),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+          ),
+          _dropdown(
+            AppI18n.t('Sensitivity', 'الحساسية'),
+            _sens,
+            {
+              'high': AppI18n.t('High (catches more, more false triggers)', 'عالية (يلتقط أكثر، تفعيل خاطئ أكثر)'),
+              'normal': AppI18n.t('Normal', 'عادية'),
+              'low': AppI18n.t('Low (fewer false triggers)', 'منخفضة (تفعيل خاطئ أقل)'),
+            },
+            (v) {
+              setState(() => _sens = v);
+              _changed();
+            },
+          ),
+        ],
         if (_mode == 'porcupine')
           Padding(
             padding: const EdgeInsets.only(top: 8),

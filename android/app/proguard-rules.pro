@@ -6,3 +6,6 @@
 # Picovoice Porcupine/Eagle are called by reflection from WakeWordService; keep them from R8.
 -keep class ai.picovoice.** { *; }
 -dontwarn ai.picovoice.**
+
+# sherpa-onnx wake word: the native library reads these Kotlin classes' fields by name.
+-keep class com.k2fsa.sherpa.onnx.** { *; }

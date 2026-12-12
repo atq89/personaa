@@ -30,6 +30,12 @@ import android.speech.tts.UtteranceProgressListener
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
+import com.k2fsa.sherpa.onnx.FeatureConfig
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import org.json.JSONObject
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
@@ -41,7 +47,8 @@ import java.util.Locale
 /**
  * Settings and helpers for the hands-free "Hi Personaa" wake word.
  *
- * Wake modes: "speech" = the phone's speech engine (no key, default), "porcupine" = Picovoice
+ * Wake modes: "bundled" = free offline keyword spotter shipped inside the app (sherpa-onnx, default),
+ * "speech" = the phone's speech engine (no key), "porcupine" = Picovoice
  * Porcupine (needs a paid AccessKey and a trained .ppn file), "app" = only while the app is open.
  * Locked-phone modes: "unlock" = ask to unlock first (default), "speak" = answer without unlocking,
  * "verify" = answer only when the speaker's voice matches (Picovoice Eagle, needs a key and enrollment).
@@ -53,7 +60,7 @@ object WakeWord {
     fun prefs(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
     fun enabled(ctx: Context) = prefs(ctx).getBoolean("enabled", false)
-    fun mode(ctx: Context) = prefs(ctx).getString("mode", "speech") ?: "speech"
+    fun mode(ctx: Context) = prefs(ctx).getString("mode", "bundled") ?: "bundled"
     fun lockedMode(ctx: Context) = prefs(ctx).getString("locked", "unlock") ?: "unlock"
 
     fun setConfig(ctx: Context, m: Map<String, Any?>) {
@@ -177,6 +184,9 @@ class WakeWordService : Service() {
     private var busy = false          // answering / speaking: wake loop is off
     private var errorStreak = 0
     private var porcupine: Any? = null
+    private var kws: KeywordSpotter? = null
+    private var kwsThread: Thread? = null
+    @Volatile private var kwsRun = false
     private var unlockReceiver: BroadcastReceiver? = null
     private var pendingQuery: String? = null
     private var watchdog: Runnable? = null
@@ -281,6 +291,9 @@ class WakeWordService : Service() {
         instance = null
         stopRecognizer()
         stopPorcupine()
+        stopBundled()
+        try { kws?.release() } catch (_: Throwable) {}
+        kws = null
         unregisterUnlock()
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         tts = null
@@ -320,6 +333,7 @@ class WakeWordService : Service() {
         if (p) {
             stopRecognizer()
             stopPorcupine()
+            stopBundled()
         } else if (!busy && !stopped) {
             beginWakeLoop()
         }
@@ -327,7 +341,13 @@ class WakeWordService : Service() {
 
     private fun beginWakeLoop() {
         if (stopped || paused || busy) return
-        if (cfg().getString("mode", "speech") == "porcupine") {
+        val mode = cfg().getString("mode", "bundled")
+        if (mode == "bundled") {
+            if (kwsThread != null) return
+            if (startBundled()) return
+            WakeWord.setConfig(this, mapOf("wake_note" to "The built-in wake word could not start; using the phone speech engine."))
+        }
+        if (mode == "porcupine") {
             if (porcupine != null) return
             if (startPorcupine()) return
             // Porcupine could not start (no valid key / model): fall back to the phone speech engine.
@@ -362,6 +382,7 @@ class WakeWordService : Service() {
         busy = true
         stopRecognizer()
         stopPorcupine()
+        stopBundled()
         if (after.length >= 3) {
             handleQuery(after, followUps = 2)
         } else {
@@ -483,6 +504,110 @@ class WakeWordService : Service() {
         try { r.destroy() } catch (_: Exception) {}
     }
 
+    // ------------------------------------------------------------------ bundled keyword spotter (free, offline)
+
+    /**
+     * Runs the sherpa-onnx keyword spotter on the microphone (16 kHz). The model (about 5 MB, English)
+     * and keywords ("hi/hello/hey personaa") are packed inside the app, so no key and no internet are needed.
+     */
+    private fun startBundled(): Boolean {
+        if (!WakeWord.hasMic(this)) return false
+        try {
+            if (kws == null) {
+                val sens = cfg().getString("kws_sens", "normal") ?: "normal"
+                val thr = when (sens) { "high" -> 0.15f; "low" -> 0.4f; else -> 0.25f }
+                val model = OnlineModelConfig(
+                    transducer = OnlineTransducerModelConfig(
+                        encoder = "kws/encoder.int8.onnx",
+                        decoder = "kws/decoder.int8.onnx",
+                        joiner = "kws/joiner.int8.onnx",
+                    ),
+                    tokens = "kws/tokens.txt",
+                    modelType = "zipformer2",
+                    numThreads = 1,
+                )
+                kws = KeywordSpotter(
+                    assetManager = assets,
+                    config = KeywordSpotterConfig(
+                        featConfig = FeatureConfig(sampleRate = 16000, featureDim = 80),
+                        modelConfig = model,
+                        maxActivePaths = 4,
+                        keywordsFile = "kws/keywords.txt",
+                        keywordsScore = 1.5f,
+                        keywordsThreshold = thr,
+                        numTrailingBlanks = 1,
+                    ),
+                )
+            }
+        } catch (_: Throwable) {
+            // Native library missing for this CPU, or the model could not be loaded.
+            kws = null
+            return false
+        }
+        val spotter = kws ?: return false
+        kwsRun = true
+        val t = Thread {
+            var rec: AudioRecord? = null
+            var stream: OnlineStream? = null
+            try {
+                val rate = 16000
+                val chunk = rate / 10
+                val minBuf = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+                @Suppress("MissingPermission")
+                rec = AudioRecord(
+                    MediaRecorder.AudioSource.VOICE_RECOGNITION, rate, AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minBuf, chunk * 8)
+                )
+                if (rec.state != AudioRecord.STATE_INITIALIZED) throw IllegalStateException("mic busy")
+                rec.startRecording()
+                stream = spotter.createStream()
+                val pcm = ShortArray(chunk)
+                val f = FloatArray(chunk)
+                while (kwsRun) {
+                    val n = rec.read(pcm, 0, chunk)
+                    if (n <= 0) { Thread.sleep(50); continue }
+                    for (i in 0 until n) f[i] = pcm[i] / 32768f
+                    stream.acceptWaveform(if (n == chunk) f else f.copyOf(n), rate)
+                    while (spotter.isReady(stream)) {
+                        spotter.decode(stream)
+                        val r = spotter.getResult(stream)
+                        if (r.keyword.isNotBlank()) {
+                            spotter.reset(stream)
+                            kwsRun = false
+                            main.post { onWake("") }
+                            break
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                if (kwsRun) {
+                    kwsRun = false
+                    main.post {
+                        WakeWord.setConfig(this, mapOf("wake_note" to "The built-in wake word stopped; using the phone speech engine."))
+                        kwsThread = null
+                        if (!busy && !stopped && !paused) listenForWake()
+                    }
+                }
+            } finally {
+                try { rec?.stop() } catch (_: Throwable) {}
+                try { rec?.release() } catch (_: Throwable) {}
+                try { stream?.release() } catch (_: Throwable) {}
+            }
+        }
+        kwsThread = t
+        t.start()
+        return true
+    }
+
+    private fun stopBundled() {
+        kwsRun = false
+        val t = kwsThread ?: return
+        kwsThread = null
+        if (Thread.currentThread() !== t) {
+            try { t.join(1500) } catch (_: InterruptedException) {}
+        }
+    }
+
     // ------------------------------------------------------------------ Porcupine (optional, via reflection)
 
     private fun startPorcupine(): Boolean {
@@ -566,6 +691,7 @@ class WakeWordService : Service() {
                         busy = true
                         stopRecognizer()
                         stopPorcupine()
+                        stopBundled()
                         answer(q, followUps = 0)
                     }
                 }, 800)
