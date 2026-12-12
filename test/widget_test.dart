@@ -38,7 +38,7 @@ void main() {
     final msg = await engine.ingestMessage(
       channel: 'whatsapp',
       senderName: 'Khalid',
-      senderAddress: '+966500',
+      senderAddress: '+966500123456',
       subject: '',
       body: 'عندنا مشكلة عطل في النظام',
       externalId: 'wa-1',
