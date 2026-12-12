@@ -257,10 +257,17 @@ def build_brief(
         speech.append(" ".join(sp_parts))
     else:
         say("لا توجد رسائل حرجة أو تحتاج إجراء." if ar else "No critical messages and nothing needs action.")
-    if att or low:
-        extra = (f"{len(att)} للعلم" if ar else f"{len(att)} for your information") if att else ""
-        extra2 = (f"{low} منخفضة الأهمية (إعلانات وإشعارات)" if ar else f"{low} low-priority (promos and notifications)") if low else ""
-        lines.append("• " + (" · ".join(x for x in (extra, extra2) if x)))
+    if att:
+        lines.append(("• للعلم" if ar else "• For your information") + f" ({len(att)}):")
+        for m in att[:max_items]:
+            lines.append("  - " + msg_line(m)[0])
+        if len(att) > max_items:
+            lines.append((f"  - و{len(att) - max_items} أخرى") if ar else f"  - +{len(att) - max_items} more")
+        if not urgent_written:
+            items = ("؛ " if ar else "; ").join(msg_line(m)[1] for m in att[:2])
+            speech.append((f"لديك {len(att)} رسالة للعلم: {items}." if ar else f"{len(att)} for your information: {items}."))
+    if low:
+        lines.append("• " + (f"{low} منخفضة الأهمية (إعلانات وإشعارات)" if ar else f"{low} low-priority (promos and notifications)"))
 
     if ongoing:
         x = ongoing[0]
@@ -342,7 +349,7 @@ def build_brief(
     else:
         nxt_step = "لا شيء عاجل الآن." if ar else "Nothing urgent right now."
     lines.append(("▶ الخطوة التالية: " if ar else "▶ Next step: ") + nxt_step)
-    speech.append(("الخطوة التالية: " if ar else "Next step: ") + nxt_step + ".")
+    speech.append(("الخطوة التالية: " if ar else "Next step: ") + nxt_step.rstrip(".") + ".")
 
     text = "\n".join(lines)
     parts = []

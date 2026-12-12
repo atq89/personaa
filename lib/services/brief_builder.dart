@@ -265,12 +265,19 @@ class BriefBuilder {
     } else {
       say(ar ? 'لا توجد رسائل حرجة أو تحتاج إجراء.' : 'No critical messages and nothing needs action.');
     }
-    if (att.isNotEmpty || low > 0) {
-      final parts = <String>[
-        if (att.isNotEmpty) ar ? '${att.length} للعلم' : '${att.length} for your information',
-        if (low > 0) ar ? '$low منخفضة الأهمية (إعلانات وإشعارات)' : '$low low-priority (promos and notifications)',
-      ];
-      lines.add('• ${parts.join(' · ')}');
+    if (att.isNotEmpty) {
+      lines.add(ar ? '• للعلم (${att.length}):' : '• For your information (${att.length}):');
+      for (final m in att.take(maxItems)) {
+        lines.add('  - ${msgLine(m).$1}');
+      }
+      if (att.length > maxItems) lines.add(more(att.length - maxItems));
+      if (urgent.isEmpty) {
+        final items = att.take(2).map((m) => msgLine(m).$2).join(ar ? '؛ ' : '; ');
+        speech.add(ar ? 'لديك ${att.length} رسالة للعلم: $items.' : '${att.length} for your information: $items.');
+      }
+    }
+    if (low > 0) {
+      lines.add(ar ? '• $low منخفضة الأهمية (إعلانات وإشعارات)' : '• $low low-priority (promos and notifications)');
     }
 
     if (ongoing.isNotEmpty) {
@@ -368,7 +375,7 @@ class BriefBuilder {
       step = ar ? 'لا شيء عاجل الآن.' : 'Nothing urgent right now.';
     }
     lines.add('${ar ? '▶ الخطوة التالية: ' : '▶ Next step: '}$step');
-    speech.add('${ar ? 'الخطوة التالية: ' : 'Next step: '}$step.');
+    speech.add('${ar ? 'الخطوة التالية: ' : 'Next step: '}${step.endsWith('.') ? step.substring(0, step.length - 1) : step}.');
 
     final parts = <String>[];
     for (final s in speech) {
