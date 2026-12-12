@@ -14,6 +14,7 @@ class VoiceService {
       MethodChannel('personal_assistant/voice');
   static const String _prefEnabled = 'voice_enabled';
   static const String _prefVoice = 'openai_tts_voice';
+  static const String _prefEngine = 'voice_engine';
   static const List<String> openAiVoices = [
     'nova',
     'alloy',
@@ -43,6 +44,19 @@ class VoiceService {
   static Future<void> setOpenAiVoice(String voice) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setString(_prefVoice, openAiVoices.contains(voice) ? voice : 'nova');
+  }
+
+  /// Which voice speaks: 'pc' (Kokoro/Piper on the PC), 'openai' (ChatGPT voice) or 'phone' (built-in).
+  /// Empty means it was never chosen: the old automatic order is used (PC, then ChatGPT, then phone).
+  static Future<String> getEngine() async {
+    final prefs = await SharedPreferences.getInstance();
+    final v = (prefs.getString(_prefEngine) ?? '').trim();
+    return const ['pc', 'openai', 'phone'].contains(v) ? v : '';
+  }
+
+  static Future<void> setEngine(String engine) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString(_prefEngine, const ['pc', 'openai', 'phone'].contains(engine) ? engine : 'phone');
   }
 
   static Future<void> stop() async {
@@ -102,11 +116,14 @@ class VoiceService {
     final prefs = await SharedPreferences.getInstance();
     final chosenKokoro =
         (kokoroVoice ?? prefs.getString('kokoro_voice') ?? 'af_heart').trim();
+    final engine = (prefs.getString(_prefEngine) ?? '').trim();
+    final tryPc = engine.isEmpty || engine == 'pc';
+    final tryOpenAi = engine.isEmpty || engine == 'openai';
     final baseUrl = (prefs.getString('backend_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
     final apiToken = (prefs.getString('api_token') ?? '').trim();
 
     // 1. Try PC Server dynamic local TTS (Kokoro for English + Piper for Arabic)
-    if (baseUrl.isNotEmpty) {
+    if (tryPc && baseUrl.isNotEmpty) {
       try {
         final res = await http
             .post(
@@ -131,7 +148,7 @@ class VoiceService {
     }
 
     // 2. Try ChatGPT Neural TTS when OpenAI API key is set
-    final openAiKey = await vault.readSecret('openai_api_key');
+    final openAiKey = tryOpenAi ? await vault.readSecret('openai_api_key') : '';
     if (openAiKey.isNotEmpty) {
       final voice = await getOpenAiVoice();
       for (final model in const ['gpt-4o-mini-tts', 'tts-1']) {

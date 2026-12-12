@@ -16,6 +16,7 @@ import android.content.pm.ServiceInfo
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.MediaPlayer
 import android.media.MediaRecorder
 import android.media.ToneGenerator
 import android.location.LocationManager
@@ -38,6 +39,7 @@ import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import org.json.JSONObject
+import java.io.File
 import java.lang.reflect.Proxy
 import java.net.HttpURLConnection
 import java.net.URL
@@ -57,6 +59,7 @@ import java.util.Locale
 object WakeWord {
     const val PREFS = "pa_wake"
     const val ACTION_STOP = "com.atq_89.personaa.WAKE_STOP"
+    const val ACTION_HUSH = "com.atq_89.personaa.WAKE_HUSH"
 
     fun prefs(ctx: Context) = ctx.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
 
@@ -180,6 +183,10 @@ class WakeWordService : Service() {
     private var recognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private var player: MediaPlayer? = null
+    private var speakFinish: (() -> Unit)? = null   // ends whatever is being spoken right now
+    @Volatile private var fetching = false          // waiting for the assistant's answer
+    @Volatile private var sessionCancel = false      // the user said stop / tapped Stop talking
     private var stopped = false
     private var paused = false
     private var busy = false          // answering / speaking: wake loop is off
@@ -254,6 +261,10 @@ class WakeWordService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == WakeWord.ACTION_HUSH) {
+            hush()
+            return START_STICKY
+        }
         if (intent?.action == WakeWord.ACTION_STOP) {
             WakeWord.setConfig(this, mapOf("enabled" to false))
             stopSelf()
@@ -303,6 +314,8 @@ class WakeWordService : Service() {
         unregisterUnlock()
         try { tts?.stop(); tts?.shutdown() } catch (_: Exception) {}
         tts = null
+        try { player?.release() } catch (_: Exception) {}
+        player = null
         super.onDestroy()
     }
 
@@ -321,14 +334,18 @@ class WakeWordService : Service() {
         val stop = PendingIntent.getService(
             this, 2, Intent(this, WakeWordService::class.java).setAction(WakeWord.ACTION_STOP), flags
         )
+        val hushPi = PendingIntent.getService(
+            this, 3, Intent(this, WakeWordService::class.java).setAction(WakeWord.ACTION_HUSH), flags
+        )
         return NotificationCompat.Builder(this, CHANNEL)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentTitle(t("Listening for \"Hi Personaa\"", "أستمع لعبارة \"هلا بيرسونا\""))
-            .setContentText(t("Tap to open. Stop to turn it off.", "اضغط للفتح. إيقاف لإغلاقه."))
+            .setContentText(t("Say \"stop\" or tap Stop talking to end an answer.", "قل \"وقف\" أو اضغط إيقاف الكلام لإنهاء الرد."))
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(open)
-            .addAction(0, t("Stop", "إيقاف"), stop)
+            .addAction(0, t("Stop talking", "إيقاف الكلام"), hushPi)
+            .addAction(0, t("Turn off", "إغلاق"), stop)
             .build()
     }
 
@@ -386,9 +403,15 @@ class WakeWordService : Service() {
     private fun onWake(after: String) {
         if (busy || stopped) return
         busy = true
+        sessionCancel = false
         stopRecognizer()
         stopPorcupine()
         stopBundled()
+        if (isStopPhrase(after)) {
+            cue()
+            endSession()
+            return
+        }
         if (after.length >= 3) {
             handleQuery(after, followUps = 2)
         } else {
@@ -413,6 +436,9 @@ class WakeWordService : Service() {
             if (delivered) return@recognize
             delivered = true
             if (text.isNullOrBlank()) {
+                endSession()
+            } else if (isStopPhrase(text)) {
+                cue()
                 endSession()
             } else {
                 handleQuery(text, followUps)
@@ -724,14 +750,19 @@ class WakeWordService : Service() {
     }
 
     private fun answer(query: String, followUps: Int) {
+        fetching = true
         Thread {
             val text = try { fetchAnswer(query) } catch (_: Exception) {
                 t("I could not reach your assistant right now.", "تعذر الوصول إلى المساعد الآن.")
             }
             main.post {
+                fetching = false
                 if (stopped) return@post
                 speak(text) {
-                    if (followUps > 0 && !stopped) {
+                    if (sessionCancel) {
+                        sessionCancel = false
+                        endSession()
+                    } else if (followUps > 0 && !stopped) {
                         cue()
                         listenForCommand(followUps - 1)
                     } else {
@@ -831,13 +862,141 @@ class WakeWordService : Service() {
 
     // ------------------------------------------------------------------ speaking
 
+    /** Speaks with the voice chosen in Settings (PC voice, ChatGPT voice or phone voice). A failed PC/ChatGPT voice falls back to the phone voice. */
     private fun speak(text: String, onDone: () -> Unit) {
+        val engine = cfg().getString("voice_engine", "") ?: ""
+        val base = (cfg().getString("base_url", "") ?: "").trim().trimEnd('/')
+        val key = cfg().getString("openai_key", "") ?: ""
+        val useNeural = (engine == "pc" && base.isNotEmpty()) || (engine == "openai" && key.isNotEmpty())
+        if (!useNeural) {
+            speakPhone(text, onDone)
+            return
+        }
+        // Fetch the audio off the main thread; text is sent to the PC (or OpenAI) exactly like the in-app voice does.
+        fetching = true
+        Thread {
+            val audio = try { fetchNeural(engine, text.take(1200)) } catch (_: Exception) { null }
+            main.post {
+                fetching = false
+                if (stopped) return@post
+                if (sessionCancel) {
+                    onDone()
+                } else if (audio == null) {
+                    speakPhone(text, onDone)
+                } else {
+                    playAudio(audio.first, audio.second, onDone) { speakPhone(text, onDone) }
+                }
+            }
+        }.start()
+    }
+
+    private fun fetchNeural(engine: String, text: String): Pair<ByteArray, String>? {
+        if (engine == "pc") {
+            val base = (cfg().getString("base_url", "") ?: "").trim().trimEnd('/')
+            val conn = URL("$base/tts/kokoro").openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 6000
+                conn.readTimeout = 25_000
+                conn.doOutput = true
+                conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+                val token = cfg().getString("token", "") ?: ""
+                if (token.isNotEmpty()) conn.setRequestProperty("X-PA-Token", token)
+                val voice = cfg().getString("kokoro_voice", "af_heart") ?: "af_heart"
+                val body = JSONObject().put("text", text).put("voice", if (voice.isEmpty()) "af_heart" else voice)
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                if (conn.responseCode != 200) return null
+                val bytes = conn.inputStream.use { it.readBytes() }
+                if (bytes.size < 100) return null
+                val ct = conn.contentType ?: ""
+                return Pair(bytes, if (ct.contains("mp3") || ct.contains("mpeg")) "mp3" else "wav")
+            } finally {
+                conn.disconnect()
+            }
+        }
+        val key = cfg().getString("openai_key", "") ?: ""
+        val voice = cfg().getString("openai_voice", "nova") ?: "nova"
+        for (model in listOf("gpt-4o-mini-tts", "tts-1")) {
+            val conn = URL("https://api.openai.com/v1/audio/speech").openConnection() as HttpURLConnection
+            try {
+                conn.requestMethod = "POST"
+                conn.connectTimeout = 8000
+                conn.readTimeout = 25_000
+                conn.doOutput = true
+                conn.setRequestProperty("Authorization", "Bearer $key")
+                conn.setRequestProperty("Content-Type", "application/json")
+                val body = JSONObject().put("model", model).put("voice", voice).put("input", text)
+                conn.outputStream.use { it.write(body.toString().toByteArray(Charsets.UTF_8)) }
+                val code = conn.responseCode
+                if (code == 200) {
+                    val bytes = conn.inputStream.use { it.readBytes() }
+                    if (bytes.size > 100) return Pair(bytes, "mp3")
+                    return null
+                }
+                if (code != 400 && code != 404) return null
+            } finally {
+                conn.disconnect()
+            }
+        }
+        return null
+    }
+
+    private fun playAudio(bytes: ByteArray, ext: String, onDone: () -> Unit, onFail: () -> Unit) {
+        var done = false
+        fun finish() {
+            if (done) return
+            done = true
+            speakFinish = null
+            try { player?.release() } catch (_: Exception) {}
+            player = null
+            main.post { onDone() }
+        }
+        try {
+            val f = File(cacheDir, "wake_tts.$ext")
+            f.writeBytes(bytes)
+            try { player?.release() } catch (_: Exception) {}
+            val mp = MediaPlayer()
+            player = mp
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(if (Build.VERSION.SDK_INT >= 26) AudioAttributes.USAGE_ASSISTANT else AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build()
+            )
+            mp.setDataSource(f.absolutePath)
+            mp.setOnCompletionListener { finish() }
+            mp.setOnErrorListener { _, _, _ ->
+                if (!done) {
+                    done = true
+                    speakFinish = null
+                    try { player?.release() } catch (_: Exception) {}
+                    player = null
+                    main.post { onFail() }
+                }
+                true
+            }
+            mp.prepare()
+            speakFinish = { finish() }
+            mp.start()
+            main.postDelayed({ finish() }, 120_000L) // never get stuck
+        } catch (_: Exception) {
+            if (!done) {
+                done = true
+                speakFinish = null
+                try { player?.release() } catch (_: Exception) {}
+                player = null
+                onFail()
+            }
+        }
+    }
+
+    private fun speakPhone(text: String, onDone: () -> Unit) {
         val engine = tts
         if (engine == null || !ttsReady) {
             main.postDelayed({ onDone() }, 200)
             return
         }
-        val hasArabic = text.any { it in '؀'..'ۿ' }
+        val hasArabic = text.any { it in '\u0600'..'\u06FF' }
         try {
             engine.language = if (hasArabic) Locale("ar") else Locale.getDefault().let { if (it.language == "ar") Locale.US else it }
         } catch (_: Exception) {
@@ -847,18 +1006,59 @@ class WakeWordService : Service() {
         fun finish() {
             if (done) return
             done = true
+            speakFinish = null
             main.post { onDone() }
         }
         engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
             override fun onStart(utteranceId: String?) {}
             override fun onDone(utteranceId: String?) { if (utteranceId == id) finish() }
+            override fun onStop(utteranceId: String?, interrupted: Boolean) { if (utteranceId == id) finish() }
             @Deprecated("Deprecated in Java")
             override fun onError(utteranceId: String?) { if (utteranceId == id) finish() }
         })
+        speakFinish = { finish() }
         // TextToSpeech takes at most ~4000 characters per call; answers are capped far below that.
         val rc = engine.speak(text, TextToSpeech.QUEUE_FLUSH, null, id)
         if (rc != TextToSpeech.SUCCESS) finish()
         main.postDelayed({ finish() }, 120_000L) // never get stuck if TTS stays silent
+    }
+
+    /** "Stop talking": cuts the voice off and ends the current conversation (back to waiting for "Hi Personaa"). */
+    private fun hush() {
+        if (!busy) return
+        sessionCancel = true
+        try { player?.stop() } catch (_: Exception) {}
+        try { tts?.stop() } catch (_: Exception) {}
+        val f = speakFinish
+        if (f != null) {
+            f()
+        } else {
+            if (!fetching) {
+                // Listening for a question: end the conversation now.
+                sessionCancel = false
+                stopRecognizer()
+                endSession()
+            }
+            // Still fetching the answer: it is skipped when it arrives (see answer()).
+        }
+    }
+
+    /** Short "stop / cancel / thanks / enough" phrases, English and Arabic, end the conversation instead of being sent as a question. */
+    private fun isStopPhrase(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return false
+        val words = raw.lowercase(Locale.ROOT)
+            .replace(Regex("[^\\p{L}\\p{N}\\s']"), " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+        if (words.isEmpty() || words.size > 4) return false
+        val joined = words.joinToString(" ")
+        val phrases = listOf("that's all", "thats all", "that is all", "that's it", "thats it", "no thanks", "no thank you", "never mind", "nevermind", "لا شكرا", "لا شكراً", "هذا كل شي", "هذا كل شيء")
+        if (phrases.any { joined == it || joined.startsWith("$it ") }) return true
+        val stops = setOf("stop", "cancel", "enough", "quiet", "silence", "bye", "goodbye", "thanks", "thank", "done",
+            "وقف", "توقف", "قف", "كفى", "كفاية", "يكفي", "خلاص", "شكرا", "شكراً", "إلغاء", "الغاء", "الغي", "ألغ", "اسكت", "سكوت", "باي")
+        val fillers = setOf("it", "please", "now", "you", "talking", "listening", "much", "so", "much", "personaa", "persona",
+            "بيرسونا", "لو", "سمحت", "جزيلا", "الآن", "الان", "يا")
+        return words.first() in stops && words.drop(1).all { it in stops || it in fillers }
     }
 
     // ------------------------------------------------------------------ Eagle voice check (optional)

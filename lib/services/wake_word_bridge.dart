@@ -6,6 +6,7 @@ import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'api_client.dart';
 import 'app_i18n.dart';
+import 'voice_service.dart';
 
 /// Talks to the native "Hi Personaa" listener (WakeWordService.kt).
 /// Modes: bundled (free offline model inside the app, default), speech (phone speech engine), porcupine (paid Picovoice key), app (only while open).
@@ -48,7 +49,19 @@ class WakeWordBridge {
       final pos = await Geolocator.getLastKnownPosition();
       if (pos != null) loc = '${pos.latitude.toStringAsFixed(4)},${pos.longitude.toStringAsFixed(4)}';
     } catch (_) {}
+    // Same voice as the rest of the app (chosen in Settings > Assistant & voice).
+    final engine = await VoiceService.getEngine();
+    var openAiKey = '';
+    if (engine == 'openai') {
+      try {
+        openAiKey = await api.local.vault.readSecret('openai_api_key');
+      } catch (_) {}
+    }
     await _call<bool>('wakeSetConfig', {
+      'voice_engine': engine,
+      'kokoro_voice': p.getString('kokoro_voice') ?? 'af_heart',
+      'openai_voice': await VoiceService.getOpenAiVoice(),
+      'openai_key': openAiKey,
       if (loc.isNotEmpty) 'loc': loc,
       if (loc.isNotEmpty) 'loc_at': DateTime.now().millisecondsSinceEpoch,
       'mode': p.getString('wake_mode') ?? 'bundled',

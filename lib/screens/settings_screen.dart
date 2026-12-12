@@ -11,6 +11,7 @@ import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
+import '../services/wake_word_bridge.dart';
 import '../widgets/call_transcripts_panel.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/wake_word_panel.dart';
@@ -86,6 +87,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   String? _serverMsg;
   String? _geminiMsg;
   String _openAiVoice = 'nova';
+  String _voiceEngine = 'pc'; // pc | openai | phone
   String _kokoroVoice = 'af_heart';
   String _speechLang = '';
   String _assistantStyle = 'mate';
@@ -125,6 +127,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final voiceOn = await VoiceService.isEnabled();
       final quiet = await AutoSyncService.isQuietHoursEnabled();
       final openAiVoice = await VoiceService.getOpenAiVoice();
+      final savedEngine = await VoiceService.getEngine();
       final voicePhrase = await VoiceAssistant.getPassphrase();
       final speechLang = (prefs.getString('speech_lang') ?? '').trim();
       bool notifOk = false;
@@ -181,6 +184,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _arMessageCtrl.text = savedMsg.isNotEmpty ? savedMsg : _defaultMissedCallMessage();
         _perms = perms;
         _openAiVoice = openAiVoice;
+        _voiceEngine = savedEngine.isNotEmpty
+            ? savedEngine
+            : (!widget.api.isStandalone ? 'pc' : (p.openaiApiKeySet ? 'openai' : 'phone'));
         _assistantStyle = p.assistantStyle;
         _geminiSet = p.geminiApiKeySet;
         _openaiSet = p.openaiApiKeySet;
@@ -264,6 +270,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await prefs.setString('speech_lang', _speechLang);
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
+      await VoiceService.setEngine(_voiceEngine);
+      await WakeWordBridge.pushConfig(widget.api); // "Hi Personaa" uses the same voice
       await AutoSyncService.setQuietHoursEnabled(_quietHours);
       await widget.api.local.notifications.setVoiceConfig(
         voice: _voiceEnabled,
@@ -684,7 +692,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
               ),
               _switch(
                 AppI18n.t('Speak replies aloud', 'نطق الردود بالصوت'),
-                AppI18n.t('PC Kokoro/Piper → ChatGPT voice → phone voice', 'خادم الكمبيوتر ← صوت ChatGPT ← صوت الهاتف'),
+                AppI18n.t('Uses the one voice chosen below', 'يستخدم الصوت الواحد المختار أدناه'),
                 _voiceEnabled,
                 (v) => setState(() => _voiceEnabled = v),
               ),
@@ -731,48 +739,75 @@ class _SettingsScreenState extends State<SettingsScreen> {
                         ],
                       ),
               ),
-              Row(
-                children: [
-                  Expanded(
-                    child: DropdownButtonFormField<String>(
-                      initialValue: VoiceService.openAiVoices.contains(_openAiVoice) ? _openAiVoice : 'nova',
-                      decoration: InputDecoration(labelText: AppI18n.t('ChatGPT voice', 'صوت ChatGPT')),
-                      items: VoiceService.openAiVoices
-                          .map((v) => DropdownMenuItem(value: v, child: Text(v)))
-                          .toList(),
-                      onChanged: (v) => setState(() => _openAiVoice = v ?? 'nova'),
-                    ),
-                  ),
-                  const SizedBox(width: 8),
-                  IconButton.filledTonal(
-                    tooltip: AppI18n.t('Test voice', 'تجربة الصوت'),
-                    onPressed: () async {
-                      await VoiceService.setOpenAiVoice(_openAiVoice);
-                      final prefs = await SharedPreferences.getInstance();
-                      await prefs.setString('kokoro_voice', _kokoroVoice);
-                      await VoiceService.speak(
-                        AppI18n.t('Hello! Personaa voice is ready.', 'مرحباً! صوت بيرسونا جاهز.'),
-                        vault: widget.api.local.vault,
-                        force: true,
-                      );
-                    },
-                    icon: const Icon(Icons.volume_up),
-                  ),
+              const SizedBox(height: 8),
+              Text(AppI18n.t('Voice (one choice)', 'الصوت (اختيار واحد)'), style: const TextStyle(fontWeight: FontWeight.w700)),
+              const SizedBox(height: 6),
+              SegmentedButton<String>(
+                showSelectedIcon: false,
+                segments: [
+                  ButtonSegment(value: 'pc', label: Text(AppI18n.t('PC voice', 'صوت الكمبيوتر'))),
+                  ButtonSegment(value: 'openai', label: Text(AppI18n.t('ChatGPT', 'ChatGPT'))),
+                  ButtonSegment(value: 'phone', label: Text(AppI18n.t('Phone', 'الهاتف'))),
                 ],
+                selected: {_voiceEngine},
+                onSelectionChanged: (v) => setState(() => _voiceEngine = v.first),
               ),
-              if (_kokoroVoices.isNotEmpty) ...[
-                const SizedBox(height: 10),
-                DropdownButtonFormField<String>(
-                  initialValue: _kokoroVoices.any((v) => v['id'] == _kokoroVoice)
-                      ? _kokoroVoice
-                      : _kokoroVoices.first['id'],
-                  decoration: InputDecoration(labelText: AppI18n.t('PC voice (Kokoro, English)', 'صوت الكمبيوتر (Kokoro)')),
-                  items: _kokoroVoices
-                      .map((v) => DropdownMenuItem(value: v['id'], child: Text('${v['label']}')))
-                      .toList(),
-                  onChanged: (v) => setState(() => _kokoroVoice = v ?? 'af_heart'),
+              Padding(
+                padding: const EdgeInsets.only(top: 6, bottom: 6),
+                child: Text(
+                  switch (_voiceEngine) {
+                    'pc' => AppI18n.t(
+                        'Free and private: Kokoro (English) and Piper (Arabic) on your PC. Needs the PC server to be on and reachable.',
+                        'مجاني وخاص: Kokoro (إنجليزي) و Piper (عربي) على الكمبيوتر. يحتاج أن يكون الخادم يعمل ومتاحاً.'),
+                    'openai' => AppI18n.t(
+                        'Natural voice from OpenAI. Needs your OpenAI key and internet (uses data).',
+                        'صوت طبيعي من OpenAI. يحتاج مفتاح OpenAI والإنترنت (يستهلك بيانات).'),
+                    _ => AppI18n.t(
+                        "The phone's built-in voice. Works offline, sounds more robotic.",
+                        'صوت الهاتف المدمج. يعمل دون إنترنت وصوته أقرب للآلي.'),
+                  },
+                  style: TextStyle(fontSize: 12.5, color: Theme.of(context).colorScheme.onSurfaceVariant),
                 ),
-              ],
+              ),
+              if (_voiceEngine == 'pc')
+                _kokoroVoices.isEmpty
+                    ? Text(
+                        widget.api.isStandalone
+                            ? AppI18n.t('Connect the PC server to pick a PC voice.', 'اربط خادم الكمبيوتر لاختيار صوت.')
+                            : AppI18n.t('PC voices could not be loaded: is the PC server running?', 'تعذر تحميل أصوات الكمبيوتر: هل الخادم يعمل؟'),
+                        style: const TextStyle(fontSize: 12.5, color: Color(0xFFEF6C00)),
+                      )
+                    : DropdownButtonFormField<String>(
+                        initialValue: _kokoroVoices.any((v) => v['id'] == _kokoroVoice) ? _kokoroVoice : _kokoroVoices.first['id'],
+                        decoration: InputDecoration(labelText: AppI18n.t('PC voice (English; Arabic uses Piper)', 'صوت الكمبيوتر (الإنجليزي؛ العربي Piper)')),
+                        items: _kokoroVoices.map((v) => DropdownMenuItem(value: v['id'], child: Text('${v['label']}'))).toList(),
+                        onChanged: (v) => setState(() => _kokoroVoice = v ?? 'af_heart'),
+                      ),
+              if (_voiceEngine == 'openai')
+                DropdownButtonFormField<String>(
+                  initialValue: VoiceService.openAiVoices.contains(_openAiVoice) ? _openAiVoice : 'nova',
+                  decoration: InputDecoration(labelText: AppI18n.t('ChatGPT voice', 'صوت ChatGPT')),
+                  items: VoiceService.openAiVoices.map((v) => DropdownMenuItem(value: v, child: Text(v))).toList(),
+                  onChanged: (v) => setState(() => _openAiVoice = v ?? 'nova'),
+                ),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: () async {
+                    await VoiceService.setEngine(_voiceEngine);
+                    await VoiceService.setOpenAiVoice(_openAiVoice);
+                    final prefs = await SharedPreferences.getInstance();
+                    await prefs.setString('kokoro_voice', _kokoroVoice);
+                    await VoiceService.speak(
+                      AppI18n.t('Hello! Personaa voice is ready.', 'مرحباً! صوت بيرسونا جاهز.'),
+                      vault: widget.api.local.vault,
+                      force: true,
+                    );
+                  },
+                  icon: const Icon(Icons.volume_up),
+                  label: Text(AppI18n.t('Test this voice', 'جرّب هذا الصوت')),
+                ),
+              ),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
                 initialValue: const ['', 'ar-SA', 'en-US'].contains(_speechLang) ? _speechLang : '',
