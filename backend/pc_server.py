@@ -39,6 +39,7 @@ from xml.sax.saxutils import escape as xml_escape
 # Live tools for the agent (date/time, weather, places, routes, web) with outbound masking.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tools  # noqa: E402
+import agent_brief  # noqa: E402
 
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
 PORT = int(os.environ.get("PA_PORT", "8787"))
@@ -1919,6 +1920,19 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 # Short date/time questions are answered instantly and exactly, without the LLM.
                 if agent_tools.is_pure_datetime(tool_run, query):
                     resp_payload = {"reply": f"{action_taken}{agent_tools.direct_answer(tool_run, ar_q)}".strip()}
+                    if created_reminder:
+                        resp_payload["reminder"] = created_reminder
+                    self._send_json(200, resp_payload)
+                    return
+
+                # Briefing / summary: built from the stored data by fixed rules (exact times, counts, order),
+                # so it is precise, instant, and works even when Ollama is off.
+                if it["briefing"]:
+                    d_ = tool_run.data
+                    wx = agent_tools._wx_line(d_["weather"], ar_q) if d_.get("weather") else ""
+                    pr = agent_brief.next_prayer_line(d_.get("prayer_times") or {}, datetime.now(), ar_q) if d_.get("prayer_times") else ""
+                    br = agent_brief.build_brief(st, datetime.now(), ar_q, wx, pr)
+                    resp_payload = {"reply": f"{action_taken}{br['text']}".strip(), "speech": br["speech"], "brief_counts": br["counts"]}
                     if created_reminder:
                         resp_payload["reminder"] = created_reminder
                     self._send_json(200, resp_payload)

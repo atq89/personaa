@@ -9,6 +9,7 @@ import 'api_client.dart';
 import 'app_i18n.dart';
 import 'device_bridge.dart';
 import 'voice_service.dart';
+import 'wake_word_bridge.dart';
 
 class AutoSyncService with WidgetsBindingObserver {
   static const MethodChannel _notifChannel =
@@ -105,6 +106,64 @@ class AutoSyncService with WidgetsBindingObserver {
     return false;
   }
 
+  DateTime? _voiceConfigAt;
+  final Set<String> _armedNative = <String>{};
+
+  /// Keeps the native (screen-locked) voice alarms in step with the voice and quiet-hours settings.
+  Future<void> _syncNativeVoice() async {
+    final last = _voiceConfigAt;
+    if (last != null && DateTime.now().difference(last) < const Duration(minutes: 10)) return;
+    _voiceConfigAt = DateTime.now();
+    try {
+      final p = await api.local.fetchProfile();
+      await api.local.notifications.setVoiceConfig(
+        voice: await VoiceService.isEnabled(),
+        quiet: await isQuietHoursEnabled(),
+        sleepStart: p.sleepStart,
+        sleepEnd: p.sleepEnd,
+      );
+    } catch (_) {}
+  }
+
+  /// Arms the "in 15 minutes" and "in 5 minutes" spoken alerts as native alarms, once per appointment.
+  Future<void> _armNativeAppointmentAlerts(AppointmentEntry a, DateTime start, DateTime now) async {
+    if (start.difference(now) > const Duration(hours: 36) || !start.isAfter(now)) return;
+    final withWho = a.withPerson.isNotEmpty ? AppI18n.t(' with ${a.withPerson}', ' مع ${a.withPerson}') : '';
+    final notif = api.local.notifications;
+    try {
+      final k15 = '${a.id}:${a.startIso}:15';
+      if (!_armedNative.contains(k15)) {
+        final msg = AppI18n.t(
+          'Reminder: you have ${a.title}$withWho in 15 minutes.',
+          'تذكير: لديك ${a.title}$withWho بعد 15 دقيقة.',
+        );
+        final r = await notif.scheduleVoiceAlarm(
+          id: 7000 + a.id,
+          at: start.subtract(const Duration(minutes: 15)),
+          title: AppI18n.t('In 15 min: ${a.title}', 'بعد 15 دقيقة: ${a.title}'),
+          body: msg,
+          spoken: msg,
+        );
+        if (r != 0) _armedNative.add(k15);
+      }
+      final k5 = '${a.id}:${a.startIso}:5';
+      if (!_armedNative.contains(k5)) {
+        final msg = AppI18n.t(
+          'Heads up! You have ${a.title}$withWho in 5 minutes.',
+          'تنبيه! لديك ${a.title}$withWho بعد 5 دقائق.',
+        );
+        final r = await notif.scheduleVoiceAlarm(
+          id: 7500 + a.id,
+          at: start.subtract(const Duration(minutes: 5)),
+          title: AppI18n.t('Starting in 5 min: ${a.title}', 'يبدأ بعد 5 د: ${a.title}'),
+          body: msg,
+          spoken: msg,
+        );
+        if (r != 0) _armedNative.add(k5);
+      }
+    } catch (_) {}
+  }
+
   Future<void> _speakAlert(String text, {bool quiet = false}) async {
     if (quiet) return;
     await VoiceService.speak(text, vault: api.local.vault);
@@ -174,18 +233,23 @@ class AutoSyncService with WidgetsBindingObserver {
       appts = await api.fetchAppointments();
     } catch (_) {}
     final quiet = await isQuietNow(appts: appts);
+    await _syncNativeVoice();
+    try {
+      await WakeWordBridge.sync(api);
+    } catch (_) {}
 
     // 1. Spoken + notification reminders 15 min & 5 min before appointments
     for (final a in appts) {
       final start = DateTime.tryParse(a.startIso);
       if (start == null) continue;
       final mins = start.difference(now).inMinutes;
+      await _armNativeAppointmentAlerts(a, start, now);
       final withWho = a.withPerson.isNotEmpty
           ? AppI18n.t(' with ${a.withPerson}', ' مع ${a.withPerson}')
           : '';
       try {
         if (mins >= 12 && mins <= 16) {
-          if (_announcedApptAlerts.add('${a.id}:15')) {
+          if (_announcedApptAlerts.add('${a.id}:15') && !await api.local.notifications.nativeHandles(7000 + a.id)) {
             final msg = AppI18n.t(
               'Reminder: you have ${a.title}$withWho in 15 minutes.',
               'تذكير: لديك ${a.title}$withWho بعد 15 دقيقة.',
@@ -198,7 +262,7 @@ class AutoSyncService with WidgetsBindingObserver {
             await _speakAlert(msg, quiet: quiet);
           }
         } else if (mins >= 1 && mins <= 6) {
-          if (_announcedApptAlerts.add('${a.id}:5')) {
+          if (_announcedApptAlerts.add('${a.id}:5') && !await api.local.notifications.nativeHandles(7500 + a.id)) {
             final msg = AppI18n.t(
               'Heads up! You have ${a.title}$withWho in $mins minutes.',
               'تنبيه! لديك ${a.title}$withWho بعد $mins دقائق.',
@@ -233,6 +297,8 @@ class AutoSyncService with WidgetsBindingObserver {
         final id = (r['id'] is int) ? r['id'] as int : int.tryParse('${r['id']}') ?? 0;
         final key = '$todayPrefix:$id:$hhmm';
         if (diff >= 0 && diff < 120 && _announcedRemindersToday.add(key)) {
+          // A native alarm already reads this one aloud (works with the screen locked).
+          if (await api.local.notifications.nativeHandles(id)) continue;
           final title = (r['title'] ?? 'Reminder').toString();
           final lower = title.toLowerCase();
           final isExercise = lower.contains('exercise') ||

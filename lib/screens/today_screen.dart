@@ -173,7 +173,7 @@ class _TodayScreenState extends State<TodayScreen> {
       final text = await widget.api.buildDailyBriefing(lat: coords?.lat, lon: coords?.lon);
       if (!mounted) return;
       setState(() => _briefing = text);
-      await VoiceService.speak(text, vault: widget.api.local.vault);
+      await VoiceService.speak(text.replaceAll(RegExp('[•▶⚠📅⏰🎯]'), ''), vault: widget.api.local.vault);
     } catch (e) {
       if (mounted) Ui.toast(context, Ui.err(e));
     } finally {

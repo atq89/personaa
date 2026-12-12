@@ -95,6 +95,12 @@ class AssistantNotificationListener : NotificationListenerService() {
         return Pair(sender, text)
     }
 
+    override fun onListenerConnected() {
+        super.onListenerConnected()
+        // Keeps the missed-call watcher alive whenever message capture is running.
+        MissedCallAutoReply.ensureWatching(applicationContext)
+    }
+
     override fun onNotificationPosted(sbn: StatusBarNotification) {
         try {
             handleNotification(sbn)

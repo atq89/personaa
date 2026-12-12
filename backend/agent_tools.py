@@ -597,11 +597,19 @@ def _has_word(text: str, w: str) -> bool:
     return w in text
 
 
+_RX_BRIEF = re.compile(
+    r"\b(briefing|brief me|my brief|summary|summari[sz]e|daily summary|what(?:'s| is| do i have)? (?:next|on)|what do i have|"
+    r"what(?:'s| is) (?:on )?my (?:day|agenda|schedule)|catch me up|status update)\b|"
+    r"(ملخص|لخص|إحاطة|احاطة|ايش عندي|وش عندي|ماذا عندي|شو عندي|وش الجديد|ايش الجديد|ما الجديد)",
+    re.I,
+)
+
+
 def detect_intents(query: str) -> dict[str, Any]:
     q = norm_digits(query).strip()
     ql = q.lower()
     personal = bool(_PERSONAL.search(ql))
-    it: dict[str, Any] = {"personal": personal, "briefing": "briefing" in ql or "ملخص يومي" in ql or "إحاطة" in ql}
+    it: dict[str, Any] = {"personal": personal, "briefing": bool(_RX_BRIEF.search(ql))}
     it["datetime"] = bool(_RX_DATE.search(ql))
     it["weather"] = bool(_RX_WEATHER.search(ql))
     it["prayer"] = bool(_RX_PRAYER.search(ql))

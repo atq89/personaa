@@ -55,4 +55,7 @@ dependencies {
     // Google code scanner (Play services UI): QR pairing with the PC server,
     // no camera permission needed.
     implementation("com.google.android.gms:play-services-code-scanner:16.1.0")
+    // Optional wake-word engines (used only if the user adds a Picovoice AccessKey in Settings).
+    implementation("ai.picovoice:porcupine-android:4.0.2")
+    implementation("ai.picovoice:eagle-android:3.0.2")
 }

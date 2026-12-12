@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="autoreply_accessibility_description">Lets Personaa press Send in WhatsApp to answer missed calls. It only runs when you switch on missed-call replies, and it only touches WhatsApp.</string>
+</resources>

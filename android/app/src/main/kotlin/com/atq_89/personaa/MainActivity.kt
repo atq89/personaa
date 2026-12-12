@@ -240,6 +240,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             return
         }
         if (requestCode == reqSpeechCode) {
+            WakeWordService.pauseListening(false)
             val res = pendingSpeechResult
             pendingSpeechResult = null
             if (res != null) {
@@ -256,6 +257,9 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         ensureTts()
+        MissedCallAutoReply.ensureWatching(this)
+        VoiceAlarms.rearm(this)
+        if (WakeWord.enabled(this) && !WakeWordService.isRunning()) WakeWord.start(this)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, notifChannelName)
             .setMethodCallHandler { call, result ->
@@ -302,6 +306,152 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                     }
                     "requestCallScreeningRole" -> {
                         requestCallScreeningRole(result)
+                    }
+                    "scheduleVoiceAlarm" -> {
+                        val status = VoiceAlarms.schedule(
+                            this,
+                            call.argument<Int>("id") ?: 0,
+                            (call.argument<Number>("atMillis") ?: 0).toLong(),
+                            call.argument<String>("title") ?: "",
+                            call.argument<String>("body") ?: "",
+                            call.argument<String>("spoken") ?: "",
+                            call.argument<Boolean>("daily") ?: false
+                        )
+                        result.success(status)
+                    }
+                    "cancelVoiceAlarm" -> {
+                        VoiceAlarms.cancel(this, call.argument<Int>("id") ?: 0)
+                        result.success(true)
+                    }
+                    "voiceAlarmState" -> {
+                        result.success(VoiceAlarms.state(this, call.argument<Int>("id") ?: 0))
+                    }
+                    "setVoiceAlarmConfig" -> {
+                        VoiceAlarms.setConfig(
+                            this,
+                            call.argument<Boolean>("voice") ?: true,
+                            call.argument<Boolean>("quiet") ?: true,
+                            call.argument<String>("sleepStart") ?: "23:00",
+                            call.argument<String>("sleepEnd") ?: "07:00"
+                        )
+                        result.success(true)
+                    }
+                    "getVoiceAlarmStatus" -> {
+                        val pm = getSystemService(android.content.Context.POWER_SERVICE) as android.os.PowerManager
+                        result.success(
+                            mapOf(
+                                "exactAllowed" to VoiceAlarms.canScheduleExact(this),
+                                "ignoringBattery" to pm.isIgnoringBatteryOptimizations(packageName)
+                            )
+                        )
+                    }
+                    "openExactAlarmSettings" -> {
+                        try {
+                            if (Build.VERSION.SDK_INT >= 31) {
+                                startActivity(
+                                    Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName"))
+                                )
+                            } else {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                            }
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "openBatterySettings" -> {
+                        try {
+                            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "wakeSetConfig" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val m = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                        WakeWord.setConfig(this, m)
+                        result.success(true)
+                    }
+                    "wakeStart" -> {
+                        if (!WakeWord.hasMic(this)) {
+                            result.success(false)
+                        } else {
+                            WakeWord.setConfig(this, mapOf("enabled" to true, "wake_note" to ""))
+                            result.success(WakeWord.start(this))
+                        }
+                    }
+                    "wakeStop" -> {
+                        WakeWord.setConfig(this, mapOf("enabled" to false))
+                        WakeWord.stop(this)
+                        result.success(true)
+                    }
+                    "wakeStatus" -> {
+                        val p = WakeWord.prefs(this)
+                        result.success(
+                            mapOf(
+                                "enabled" to WakeWord.enabled(this),
+                                "running" to WakeWordService.isRunning(),
+                                "mic" to WakeWord.hasMic(this),
+                                "note" to (p.getString("wake_note", "") ?: ""),
+                                "hasProfile" to !(p.getString("eagle_profile", "") ?: "").isEmpty(),
+                                "hasPpn" to !(p.getString("ppn_path", "") ?: "").isEmpty(),
+                                "enrollState" to WakeWord.enrollState,
+                                "enrollPercent" to WakeWord.enrollPercent,
+                                "enrollMessage" to WakeWord.enrollMessage
+                            )
+                        )
+                    }
+                    "wakeEnrollStart" -> {
+                        WakeWord.enrollEagle(this)
+                        result.success(true)
+                    }
+                    "wakeEnrollClear" -> {
+                        WakeWord.clearEnrollment(this)
+                        result.success(true)
+                    }
+                    "wakeSavePpn" -> {
+                        try {
+                            val bytes = call.argument<ByteArray>("bytes")
+                            if (bytes == null || bytes.isEmpty()) {
+                                result.success(false)
+                            } else {
+                                val f = java.io.File(filesDir, "wake_keyword.ppn")
+                                f.writeBytes(bytes)
+                                WakeWord.setConfig(this, mapOf("ppn_path" to f.absolutePath))
+                                result.success(true)
+                            }
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
+                    }
+                    "getAutoReplyConfig" -> {
+                        result.success(
+                            mapOf(
+                                "enabled" to MissedCallAutoReply.isEnabled(this),
+                                "message" to MissedCallAutoReply.rawMessage(this),
+                                "accessibilityEnabled" to MissedCallAutoReply.isAccessibilityEnabled(this),
+                                "callLogGranted" to MissedCallAutoReply.hasCallLogPermission(this),
+                                "smsGranted" to MissedCallAutoReply.hasSmsPermission(this),
+                                "whatsappInstalled" to (MissedCallAutoReply.whatsappPackage(this) != null)
+                            )
+                        )
+                    }
+                    "setAutoReplyConfig" -> {
+                        MissedCallAutoReply.configure(
+                            this,
+                            call.argument<Boolean>("enabled") ?: false,
+                            call.argument<String>("message") ?: ""
+                        )
+                        result.success(true)
+                    }
+                    "openAccessibilitySettings" -> {
+                        try {
+                            startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                            result.success(true)
+                        } catch (_: Exception) {
+                            result.success(false)
+                        }
                     }
                     "openApp" -> {
                         val name = call.argument<String>("name") ?: ""
@@ -384,16 +534,29 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         }
                         try {
                             pendingSpeechResult = result
+                            WakeWordService.pauseListening(true)
                             @Suppress("DEPRECATION")
                             startActivityForResult(intent, reqSpeechCode)
                         } catch (_: Exception) {
                             pendingSpeechResult = null
+                            WakeWordService.pauseListening(false)
                             result.success("")
                         }
                     }
                     else -> result.notImplemented()
                 }
             }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (WakeWord.enabled(this) && !WakeWordService.isRunning()) WakeWord.start(this)
+    }
+
+    override fun onStop() {
+        super.onStop()
+        // "Only while the app is open" mode: the listener follows the screen.
+        if (WakeWord.enabled(this) && WakeWord.mode(this) == "app") WakeWord.stop(this)
     }
 
     override fun onDestroy() {

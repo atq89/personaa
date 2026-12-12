@@ -861,6 +861,9 @@ class ApiClient {
   }
 
   Future<void> deleteAppointment(int appointmentId) async {
+    // Drop the spoken alerts that were armed for it.
+    await local.notifications.cancel(7000 + appointmentId);
+    await local.notifications.cancel(7500 + appointmentId);
     if (isStandalone) return local.deleteAppointment(appointmentId);
     final res = await http
         .delete(Uri.parse('$_base/appointments/$appointmentId'), headers: _headers)

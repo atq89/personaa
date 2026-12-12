@@ -10,6 +10,7 @@ import 'secure_vault.dart';
 import 'encrypted_store.dart';
 import 'gemini_models.dart';
 import 'message_rules.dart';
+import 'brief_builder.dart';
 
 class LocalEngine {
   final SecureVault vault = SecureVault();
@@ -1851,13 +1852,52 @@ class LocalEngine {
     }
   }
 
-  Future<String> buildDailyBriefing({double? lat, double? lon}) async {
-    return askAgent(
-      'Give me my daily briefing: summarize unread emails/messages and actions needed, '
-      'calls, today appointments, weather, prayer times, and top life goal tip.',
-      lat: lat,
-      lon: lon,
+  static final RegExp _briefRx = RegExp(
+    r"\b(briefing|brief me|my brief|summary|summari[sz]e|what do i have|what(?:'s| is) next|catch me up|my (?:day|agenda|schedule))\b|"
+    r"(ملخص|لخص|إحاطة|احاطة|ايش عندي|وش عندي|ماذا عندي|شو عندي)",
+    caseSensitive: false,
+  );
+
+  /// Precise brief from the stored data (fixed rules, no AI, works offline).
+  /// [withExtras] adds the weather and next-prayer lines (two short web calls).
+  Future<BriefResult> buildBrief({double? lat, double? lon, bool withExtras = true}) async {
+    final profile = await _readProfileMap();
+    final ar = (profile['language'] ?? 'en').toString() == 'ar';
+    var weatherLine = '';
+    var prayerLine = '';
+    if (withExtras) {
+      final curLat = lat ?? (profile['lat'] as num?)?.toDouble() ?? 24.7136;
+      final curLon = lon ?? (profile['lon'] as num?)?.toDouble() ?? 46.6753;
+      final w = await _fetchWeather(curLat, curLon, (profile['city'] ?? '').toString());
+      if (w['temperature_c'] != null) {
+        weatherLine = ar
+            ? 'الطقس في ${w['city']}: ${w['temperature_c']}°م'
+            : 'Weather in ${w['city']}: ${w['temperature_c']}°C';
+      }
+      final pr = await _fetchPrayers(
+        (profile['city'] ?? 'Riyadh').toString(),
+        (profile['country'] ?? 'Saudi Arabia').toString(),
+        lat: curLat,
+        lon: curLon,
+      );
+      prayerLine = BriefBuilder.nextPrayerLine(pr, DateTime.now(), ar);
+    }
+    return BriefBuilder.build(
+      profile: profile,
+      messages: await _readList(_kMessages),
+      appointments: await _readList(_kAppointments),
+      reminders: await _readList(_kReminders),
+      goals: await _readList(_kGoals),
+      calls: await _readList(_kCalls),
+      now: DateTime.now(),
+      ar: ar,
+      weatherLine: weatherLine,
+      prayerLine: prayerLine,
     );
+  }
+
+  Future<String> buildDailyBriefing({double? lat, double? lon}) async {
+    return (await buildBrief(lat: lat, lon: lon)).text;
   }
 
   /// Parses "18:00", "7:30", "6 pm", "٦ مساءً" etc. into HH:MM (24h), or null.
@@ -1909,6 +1949,11 @@ class LocalEngine {
         timeHhmm: hhmm,
       );
       actionTaken = 'Added reminder at $hhmm.\n';
+    }
+
+    if (!wantsReminder && _briefRx.hasMatch(query)) {
+      final wantsExtras = qLower.contains('weather') || qLower.contains('prayer') || query.contains('طقس') || query.contains('صلاة');
+      return (await buildBrief(lat: lat, lon: lon, withExtras: wantsExtras)).text;
     }
 
     if (lat != null && lon != null) {

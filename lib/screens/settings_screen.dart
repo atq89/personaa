@@ -12,6 +12,7 @@ import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 import '../widgets/ui_kit.dart';
+import '../widgets/wake_word_panel.dart';
 import 'setup_wizard_screen.dart';
 
 /// Settings, grouped into short sections. Opened from the gear in the top bar.
@@ -65,6 +66,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _quietHours = true;
   bool _notifAccessEnabled = false;
   bool _screeningEnabled = false;
+  bool _vaExact = true;
+  bool _vaBattery = true;
   bool _arEnabled = false;
   bool _arAccessibility = false;
   bool _arCallLog = false;
@@ -129,6 +132,13 @@ class _SettingsScreenState extends State<SettingsScreen> {
       } catch (_) {}
       final screening = await widget.device.isCallScreeningEnabled();
       final ar = await widget.device.getAutoReplyConfig();
+      var vaExact = true;
+      var vaBattery = true;
+      try {
+        final st = await _native.invokeMapMethod<String, dynamic>('getVoiceAlarmStatus');
+        vaExact = st?['exactAllowed'] != false;
+        vaBattery = st?['ignoringBattery'] != false;
+      } catch (_) {}
       final perms = await widget.device.getPermissionStatuses();
       // If the profile cannot be loaded we must NOT show an empty form:
       // saving it would overwrite the real profile with blanks.
@@ -159,6 +169,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _speechLang = speechLang;
         _notifAccessEnabled = notifOk;
         _screeningEnabled = screening;
+        _vaExact = vaExact;
+        _vaBattery = vaBattery;
         _arEnabled = ar['enabled'] == true;
         _arAccessibility = ar['accessibilityEnabled'] == true;
         _arCallLog = ar['callLogGranted'] == true;
@@ -252,6 +264,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await AutoSyncService.setQuietHoursEnabled(_quietHours);
+      await widget.api.local.notifications.setVoiceConfig(
+        voice: _voiceEnabled,
+        quiet: _quietHours,
+        sleepStart: _sleepStart,
+        sleepEnd: _sleepEnd,
+      );
       await widget.device.setAutoReplyConfig(enabled: _arEnabled, message: _arMessageCtrl.text);
       await VoiceAssistant.setPassphrase(_voicePhraseCtrl.text);
       await widget.api.updateProfile(payload);
@@ -676,6 +694,42 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _quietHours,
                 (v) => setState(() => _quietHours = v),
               ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(_vaExact && _vaBattery ? Icons.check_circle : Icons.error_outline,
+                    color: _vaExact && _vaBattery ? const Color(0xFF2E7D32) : const Color(0xFFEF6C00)),
+                title: Text(AppI18n.t('Spoken reminders with the screen locked', 'التذكيرات الصوتية والشاشة مقفلة')),
+                subtitle: Text(_vaExact && _vaBattery
+                    ? AppI18n.t('Ready: reminders and appointment alerts are read aloud even when locked.',
+                        'جاهز: تُقرأ التذكيرات وتنبيهات المواعيد بصوت عالٍ حتى والشاشة مقفلة.')
+                    : AppI18n.t('Allow exact alarms and unrestricted battery, otherwise Android may delay or skip them.',
+                        'اسمح بالمنبهات الدقيقة وبدون قيود البطارية، وإلا قد يؤخر أندرويد التذكيرات أو يتجاوزها.')),
+                trailing: _vaExact && _vaBattery
+                    ? null
+                    : Wrap(
+                        spacing: 4,
+                        children: [
+                          if (!_vaExact)
+                            TextButton(
+                              onPressed: () async {
+                                try {
+                                  await _native.invokeMethod('openExactAlarmSettings');
+                                } catch (_) {}
+                              },
+                              child: Text(AppI18n.t('Alarms', 'المنبهات')),
+                            ),
+                          if (!_vaBattery)
+                            TextButton(
+                              onPressed: () async {
+                                try {
+                                  await _native.invokeMethod('openBatterySettings');
+                                } catch (_) {}
+                              },
+                              child: Text(AppI18n.t('Battery', 'البطارية')),
+                            ),
+                        ],
+                      ),
+              ),
               Row(
                 children: [
                   Expanded(
@@ -937,6 +991,12 @@ class _SettingsScreenState extends State<SettingsScreen> {
               _field(_twilioTokenCtrl, 'Twilio Auth Token', obscure: true),
               _field(_twilioNumCtrl, AppI18n.t('Twilio phone number', 'رقم Twilio'), type: TextInputType.phone),
             ],
+          ),
+          _section(
+            icon: Icons.record_voice_over_outlined,
+            title: AppI18n.t('Hands-free "Hi Personaa"', 'التحدث دون لمس "هلا بيرسونا"'),
+            subtitle: AppI18n.t('Wake word, summary by voice, locked-phone rules', 'كلمة التنبيه والملخص بالصوت وقواعد الهاتف المقفل'),
+            children: [WakeWordPanel(api: widget.api)],
           ),
           _section(
             icon: Icons.phone_missed_outlined,

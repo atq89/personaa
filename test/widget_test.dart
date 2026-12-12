@@ -4,6 +4,7 @@ import 'package:personaa/main.dart';
 import 'package:personaa/models/assistant_models.dart';
 import 'package:personaa/services/agent_prompts.dart';
 import 'package:personaa/services/api_client.dart';
+import 'package:personaa/services/brief_builder.dart';
 import 'package:personaa/services/local_engine.dart';
 import 'package:personaa/services/message_rules.dart';
 import 'package:personaa/services/pii_guard.dart';
@@ -361,5 +362,51 @@ void main() {
       ],
     });
     expect(AgentPrompt.fromJsonList(msg.docPrompts).single.kind, 'xlsx');
+  });
+  test('Daily brief is exact, ordered and bilingual', () {
+    final now = DateTime(2026, 12, 12, 14, 10);
+    List<Map<String, dynamic>> msgs() => [
+          {'status': 'unread', 'priority': 'critical', 'sender_name': 'Finance', 'needs_summary': 'Approve PO 4471', 'received_at': '2026-12-12T13:30:00'},
+          {'status': 'unread', 'priority': 'action_needed', 'sender_name': 'Omar', 'subject': 'Contract draft', 'received_at': '2026-12-12T09:00:00'},
+          {'status': 'unread', 'priority': 'not_important', 'sender_name': 'Shop', 'subject': 'sale'},
+          {'status': 'read', 'priority': 'critical', 'sender_name': 'Old', 'subject': 'x'},
+        ];
+    BriefResult run(bool ar) => BriefBuilder.build(
+          profile: {'name': 'Ahmed Qanadeely', 'sleep_start': '23:00', 'sleep_end': '07:00'},
+          messages: msgs(),
+          appointments: [
+            {'title': 'Vendor call', 'with_person': 'KPMG', 'start_iso': '2026-12-12T15:00', 'end_iso': '2026-12-12T15:30'},
+            {'title': 'Review', 'with_person': '', 'start_iso': '2026-12-12T15:15', 'end_iso': '2026-12-12T16:00'},
+          ],
+          reminders: [
+            {'title': 'Send report', 'time_hhmm': '17:00'},
+            {'title': 'old', 'time_hhmm': '08:00'},
+          ],
+          goals: [
+            {'title': 'Read book', 'priority': 'serious', 'status': 'active', 'progress_pct': 20, 'target_date': '2026-12-10'},
+          ],
+          calls: const [],
+          now: now,
+          ar: ar,
+        );
+    final en = run(false);
+    expect(en.text, contains('CRITICAL (1)'));
+    expect(en.text, contains('Finance: Approve PO 4471 (40 min ago)'));
+    expect(en.text, contains('Conflict: Vendor call overlaps Review at 15:15'));
+    expect(en.text, contains('Longest free window: 16:00–23:00 (7 h)'));
+    expect(en.text, contains('17:00 Send report'));
+    expect(en.text, isNot(contains('old')));
+    expect(en.text, contains('overdue by 2 d, 20% done'));
+    expect(en.speech, contains('in 50 min'));
+    expect(en.speech, isNot(contains('▶')));
+    expect(en.counts['critical'], 1);
+    expect(en.counts['low'], 1);
+    final ar = run(true);
+    expect(ar.text, contains('حرج (1)'));
+    expect(ar.speech, contains('خلال 50 دقيقة'));
+    expect(
+      BriefBuilder.nextPrayerLine({'Asr': '15:20', 'Maghrib': '17:40'}, now, false),
+      'Next prayer: Asr 15:20 (in 1 h 10 min)',
+    );
   });
 }
