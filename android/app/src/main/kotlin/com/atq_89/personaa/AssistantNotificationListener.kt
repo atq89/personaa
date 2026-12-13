@@ -173,5 +173,9 @@ class AssistantNotificationListener : NotificationListenerService() {
             arr
         }
         prefs.edit().putString(KEY_QUEUE, trimmed.toString()).apply()
+        // An answer to a missed-call message continues as a conversation (booking a time, a call back).
+        Dialogue.onIncoming(applicationContext, sbn, channel, title, senderAddress, text, contentId)
+        // A WhatsApp voice message: remember who it is from, so its audio file can be matched to the sender.
+        if (channel == "whatsapp") VoiceNotes.notePlaceholder(applicationContext, title, senderAddress, text, sbn.postTime)
     }
 }

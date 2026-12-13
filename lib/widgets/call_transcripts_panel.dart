@@ -18,6 +18,7 @@ class CallTranscriptsPanel extends StatefulWidget {
 class _CallTranscriptsPanelState extends State<CallTranscriptsPanel> {
   CallArchiveSettings? _s;
   Map<String, dynamic> _info = const {};
+  Map<String, dynamic> _vinfo = const {};
   String _error = '';
   bool _busy = false;
 
@@ -32,10 +33,12 @@ class _CallTranscriptsPanelState extends State<CallTranscriptsPanel> {
     try {
       final s = await widget.api.fetchCallSettings();
       final info = await CallRecordingSync.info();
+      final vinfo = await CallRecordingSync.voiceInfo();
       if (!mounted) return;
       setState(() {
         _s = s;
         _info = info;
+        _vinfo = vinfo;
         _error = '';
       });
     } catch (e) {
@@ -128,6 +131,63 @@ class _CallTranscriptsPanelState extends State<CallTranscriptsPanel> {
             s.mic,
             'mic',
           ),
+          _switch(
+            AppI18n.t('WhatsApp voice messages', 'الرسائل الصوتية في واتساب'),
+            AppI18n.t(
+              'Turns each new voice message into text on your PC and puts what it asks for in your Inbox (who must act, appointment, call back).',
+              'يحوّل كل رسالة صوتية جديدة إلى نص على كمبيوترك ويضع ما تطلبه في الوارد (من عليه التصرف، موعد، اتصال).',
+            ),
+            s.voiceNotes,
+            'voice_notes',
+          ),
+          if (CallRecordingSync.available && s.voiceNotes)
+            Container(
+              margin: const EdgeInsets.only(bottom: 8),
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(color: cs.surfaceContainerHighest, borderRadius: BorderRadius.circular(12)),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    AppI18n.t(
+                      'Personaa reads the voice files WhatsApp saves on this phone (WhatsApp must download them: auto-download on). '
+                          'If nothing arrives, choose the folder once: Android > media > com.whatsapp > WhatsApp > Media > WhatsApp Voice Notes, then "Use this folder".',
+                      'يقرأ بيرسونا ملفات الصوت التي يحفظها واتساب على هذا الهاتف (يجب أن ينزّلها واتساب: التنزيل التلقائي). '
+                          'إذا لم يصل شيء فاختر المجلد مرة واحدة: Android > media > com.whatsapp > WhatsApp > Media > WhatsApp Voice Notes ثم "استخدام هذا المجلد".',
+                    ),
+                    style: const TextStyle(fontSize: 12.5),
+                  ),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 4,
+                    children: [
+                      if (_vinfo['access'] != true)
+                        FilledButton.icon(
+                          onPressed: () async {
+                            await CallRecordingSync.requestAccess();
+                            await _load();
+                          },
+                          icon: const Icon(Icons.audio_file_outlined, size: 18),
+                          label: Text(AppI18n.t('Allow access to audio', 'السماح بالوصول للصوتيات')),
+                        ),
+                      OutlinedButton.icon(
+                        onPressed: () async {
+                          await CallRecordingSync.pickVoiceFolder();
+                          await _load();
+                        },
+                        icon: const Icon(Icons.folder_open_outlined, size: 18),
+                        label: Text(_vinfo['folder'] == true
+                            ? AppI18n.t('Change voice-notes folder', 'تغيير مجلد الرسائل الصوتية')
+                            : AppI18n.t('Choose voice-notes folder', 'اختيار مجلد الرسائل الصوتية')),
+                      ),
+                      if (_vinfo['access'] == true || _vinfo['folder'] == true)
+                        Pill(AppI18n.t('Ready', 'جاهز'), color: const Color(0xFF2E7D32), icon: Icons.check),
+                    ],
+                  ),
+                ],
+              ),
+            ),
           _switch(
             AppI18n.t('Upload only on Wi-Fi', 'الرفع عبر الواي فاي فقط'),
             AppI18n.t('Saves mobile data: recordings wait until Wi-Fi.', 'يوفر بيانات الجوال: التسجيلات تنتظر الواي فاي.'),

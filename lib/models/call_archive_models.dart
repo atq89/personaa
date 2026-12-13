@@ -42,7 +42,7 @@ class CallSuggestion {
 
 class CallArchiveItem {
   final String id;
-  final String source; // twilio | phone_recording | mic
+  final String source; // twilio | phone_recording | mic | voice_note
   final String startedAt;
   final int durationS;
   final String callerName;
@@ -136,6 +136,7 @@ class CallArchiveSettings {
   final bool twilio;
   final bool phoneRecordings;
   final bool mic;
+  final bool voiceNotes;
   final bool wifiOnly;
   final bool suggest;
   final int retentionDays;
@@ -150,6 +151,7 @@ class CallArchiveSettings {
     this.twilio = true,
     this.phoneRecordings = true,
     this.mic = true,
+    this.voiceNotes = true,
     this.wifiOnly = true,
     this.suggest = true,
     this.retentionDays = 0,
@@ -167,6 +169,7 @@ class CallArchiveSettings {
       twilio: _bool(s['twilio'], true),
       phoneRecordings: _bool(s['phone_recordings'], true),
       mic: _bool(s['mic'], true),
+      voiceNotes: _bool(s['voice_notes'], true),
       wifiOnly: _bool(s['wifi_only'], true),
       suggest: _bool(s['suggest'], true),
       retentionDays: _int(s['retention_days']),

@@ -25,6 +25,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private val speechChannelName = "personal_assistant/speech"
     private val reqSpeechCode = 9402
     private val reqScreeningRoleCode = 9403
+    private val reqVoiceFolderCode = 9404
     private var pendingRoleResult: MethodChannel.Result? = null
 
     private var tts: TextToSpeech? = null
@@ -32,6 +33,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var mediaPlayer: MediaPlayer? = null
     private var pendingTtsText: String? = null
     private var pendingSpeechResult: MethodChannel.Result? = null
+    private var pendingFolderResult: MethodChannel.Result? = null
 
     override fun onInit(status: Int) {
         ttsReady = status == TextToSpeech.SUCCESS
@@ -239,6 +241,18 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
             res?.success(isCallScreeningRoleHeld())
             return
         }
+        if (requestCode == reqVoiceFolderCode) {
+            val res = pendingFolderResult
+            pendingFolderResult = null
+            val uri = data?.data
+            if (resultCode == Activity.RESULT_OK && uri != null) {
+                VoiceNotes.saveTree(this, uri)
+                res?.success(true)
+            } else {
+                res?.success(false)
+            }
+            return
+        }
         if (requestCode == reqSpeechCode) {
             WakeWordService.pauseListening(false)
             val res = pendingSpeechResult
@@ -404,6 +418,38 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                             runOnUiThread { result.success(b) }
                         }.start()
                     }
+                    "voiceNoteInfo" -> result.success(
+                        mapOf("access" to CallRecordings.hasAccess(this), "folder" to VoiceNotes.hasTree(this))
+                    )
+                    "voiceNoteScan" -> {
+                        val since = (call.argument<Number>("sinceSec") ?: 0).toLong()
+                        val lim = (call.argument<Number>("limit") ?: 10).toInt()
+                        Thread {
+                            val l = VoiceNotes.scan(this, since, lim)
+                            runOnUiThread { result.success(l) }
+                        }.start()
+                    }
+                    "voiceNoteRead" -> {
+                        val ref = call.argument<String>("ref") ?: ""
+                        Thread {
+                            val b = VoiceNotes.read(this, ref)
+                            runOnUiThread { result.success(b) }
+                        }.start()
+                    }
+                    "voiceNotePickFolder" -> {
+                        if (pendingFolderResult != null) {
+                            result.success(false)
+                        } else {
+                            try {
+                                pendingFolderResult = result
+                                @Suppress("DEPRECATION")
+                                startActivityForResult(VoiceNotes.pickFolderIntent(), reqVoiceFolderCode)
+                            } catch (_: Exception) {
+                                pendingFolderResult = null
+                                result.success(false)
+                            }
+                        }
+                    }
                     "openPhoneApp" -> result.success(CallRecordings.openPhoneApp(this))
                     "convRecStart" -> result.success(WakeWord.hasMic(this) && ConversationRecorderService.start(this))
                     "convRecStop" -> {
@@ -478,6 +524,12 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                                 "whatsappInstalled" to (MissedCallAutoReply.whatsappPackage(this) != null)
                             )
                         )
+                    }
+                    "dialogueSetConfig" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val m = (call.arguments as? Map<String, Any?>) ?: emptyMap()
+                        Dialogue.configure(this, (m["base_url"] ?: "").toString(), (m["token"] ?: "").toString(), (m["mode"] ?: "auto").toString())
+                        result.success(true)
                     }
                     "setAutoReplyConfig" -> {
                         MissedCallAutoReply.configure(

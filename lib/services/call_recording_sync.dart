@@ -16,6 +16,8 @@ class CallRecordingSync {
   static const _kSince = 'callrec_since_sec';
   static const _kDone = 'callrec_done_keys';
   static const _kPendingMic = 'callrec_pending_mic';
+  static const _kVnSince = 'voicenote_since_sec';
+  static const _kVnDone = 'voicenote_done_keys';
   static const int _maxBytes = 150 * 1024 * 1024;
   static bool _running = false;
 
@@ -27,6 +29,26 @@ class CallRecordingSync {
       return Map<String, dynamic>.from(await _ch.invokeMapMethod<String, dynamic>('callRecInfo') ?? const {});
     } catch (_) {
       return const {};
+    }
+  }
+
+  /// WhatsApp voice notes: {access: audio permission, folder: a voice-notes folder was chosen}.
+  static Future<Map<String, dynamic>> voiceInfo() async {
+    if (!available) return const {};
+    try {
+      return Map<String, dynamic>.from(await _ch.invokeMapMethod<String, dynamic>('voiceNoteInfo') ?? const {});
+    } catch (_) {
+      return const {};
+    }
+  }
+
+  /// Lets the person choose the WhatsApp voice-notes folder once (needed on phones that hide it from the media library).
+  static Future<bool> pickVoiceFolder() async {
+    if (!available) return false;
+    try {
+      return (await _ch.invokeMethod<bool>('voiceNotePickFolder')) ?? false;
+    } catch (_) {
+      return false;
     }
   }
 
@@ -191,6 +213,60 @@ class CallRecordingSync {
         if (done.length > 500) done.removeRange(0, done.length - 500);
         await p.setStringList(_kDone, done);
         await p.setInt(_kSince, since);
+      }
+
+      // 3) WhatsApp voice messages: sent to the PC, written out as text and analysed there
+      if (s.voiceNotes && !waitForWifi) {
+        final vi = await voiceInfo();
+        if (vi['access'] == true || vi['folder'] == true) {
+          final nowSec = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+          var since = p.getInt(_kVnSince) ?? 0;
+          if (since == 0) {
+            since = nowSec - 120; // first time: only voice notes from now on
+            await p.setInt(_kVnSince, since);
+          }
+          final raw = await _ch.invokeListMethod<dynamic>('voiceNoteScan', {'sinceSec': since, 'limit': 8}) ?? const [];
+          final done = (p.getStringList(_kVnDone) ?? <String>[]).toList();
+          for (final item in raw) {
+            final m = Map<String, dynamic>.from(item as Map);
+            final size = (m['size'] as num?)?.toInt() ?? 0;
+            final name = (m['name'] ?? 'voice.opus').toString();
+            final key = 'vn:$name:$size';
+            final added = (m['addedSec'] as num?)?.toInt() ?? since;
+            if (done.contains(key) || size > 40 * 1024 * 1024) {
+              since = added > since ? added : since;
+              continue;
+            }
+            final Uint8List? bytes;
+            try {
+              bytes = await _ch.invokeMethod<Uint8List>('voiceNoteRead', {'ref': m['ref']});
+            } catch (_) {
+              break;
+            }
+            if (bytes == null || bytes.isEmpty) {
+              since = added > since ? added : since;
+              continue;
+            }
+            try {
+              await api.uploadCallAudio(
+                bytes,
+                source: 'voice_note',
+                key: key,
+                fileName: name,
+                startedIso: DateTime.fromMillisecondsSinceEpoch(added * 1000).toIso8601String(),
+                callerName: (m['sender'] ?? '').toString(),
+                callerNumber: (m['number'] ?? '').toString(),
+              );
+              done.add(key);
+              since = added > since ? added : since;
+            } catch (_) {
+              break; // keep this one for the next round
+            }
+          }
+          if (done.length > 500) done.removeRange(0, done.length - 500);
+          await p.setStringList(_kVnDone, done);
+          await p.setInt(_kVnSince, since);
+        }
       }
     } finally {
       _running = false;

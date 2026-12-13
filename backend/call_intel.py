@@ -134,7 +134,8 @@ def _chunks(text: str, size: int = 6000) -> list[str]:
 
 def _prompt(text: str, now: datetime, owner: str, caller: str, source: str) -> str:
     return (
-        f"You analyse a phone conversation for {owner or 'the user'} (the owner of this assistant). "
+        f"You analyse {'a WhatsApp voice message sent to' if source == 'voice_note' else 'a phone conversation for'} "
+        f"{owner or 'the user'} (the owner of this assistant). "
         f"Other party: {caller or 'unknown'}. Recording source: {source}. Today is {now.strftime('%A %Y-%m-%d %H:%M')}.\n"
         "The text is an automatic transcript: it may contain Arabic (any dialect), English or both, and recognition mistakes. "
         "Use only what was actually said; never invent names, dates, amounts or promises.\n"

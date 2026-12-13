@@ -1,7 +1,8 @@
 """Call archive: stores transcripts, summaries and suggested actions on the PC and processes new calls in the background.
 
 Sources: "twilio" (calls Personaa answered; the text already exists), "phone_recording" (the phone's own call
-recorder files sent by the app) and "mic" (a recording made on speaker with the phone microphone).
+recorder files sent by the app), "mic" (a recording made on speaker with the phone microphone) and "voice_note"
+(a WhatsApp voice message; its text is also put into the Inbox so the action it asks for shows up there).
 Audio is deleted right after it has been transcribed; only the text is kept.
 """
 
@@ -26,11 +27,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "twilio": True,            # calls Personaa answers
     "phone_recordings": True,  # recordings made by the phone's own call recorder
     "mic": True,               # speaker-phone / in-person recordings made inside Personaa
+    "voice_notes": True,       # WhatsApp voice messages picked up from the phone
     "wifi_only": True,         # the app uploads phone recordings only on Wi-Fi (saves mobile data)
     "retention_days": 0,       # 0 = keep forever
     "suggest": True,           # suggest calendar / reminder / goal items after each call
 }
-SOURCES = ("twilio", "phone_recording", "mic")
+SOURCES = ("twilio", "phone_recording", "mic", "voice_note")
 MAX_UPLOAD = 300 * 1024 * 1024
 
 
@@ -41,6 +43,7 @@ class Host:
     owner_and_terms: Callable[[], tuple[str, list[str]]]
     twilio_pending: Callable[[], list[dict[str, Any]]]
     twilio_done: Callable[[str], None]
+    on_voice_note: Callable[[dict[str, Any]], None] | None = None  # puts a transcribed voice note into the Inbox
 
 
 def _now_iso() -> str:
@@ -108,7 +111,8 @@ class Archive:
 
     def source_enabled(self, source: str) -> bool:
         s = self.settings()
-        return bool(s["enabled"] and s.get(source if source != "phone_recording" else "phone_recordings", True))
+        key = {"phone_recording": "phone_recordings", "voice_note": "voice_notes"}.get(source, source)
+        return bool(s["enabled"] and s.get(key, True))
 
     # ---------------------------------------------------------------- store
     def _write(self, rec: dict[str, Any]) -> None:
@@ -351,6 +355,11 @@ class Archive:
             summary={"en": res["summary_en"], "ar": res["summary_ar"]},
             key_points=res["key_points"], suggestions=suggestions, ai=res["ai"],
         )
+        if rec.get("source") == "voice_note" and self.host.on_voice_note is not None:
+            try:
+                self.host.on_voice_note(self.get(rid) or rec)
+            except Exception:
+                pass  # the transcript is saved either way
 
     def _do_translate(self, rid: str, to: str) -> None:
         rec = self.get(rid)

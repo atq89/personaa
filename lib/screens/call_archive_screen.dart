@@ -12,12 +12,14 @@ String _sourceLabel(String s) => switch (s) {
       'twilio' => AppI18n.t('Answered by Personaa', 'رد عليها بيرسونا'),
       'phone_recording' => AppI18n.t('Phone recording', 'تسجيل الهاتف'),
       'mic' => AppI18n.t('Microphone recording', 'تسجيل بالميكروفون'),
+      'voice_note' => AppI18n.t('WhatsApp voice message', 'رسالة صوتية واتساب'),
       _ => s,
     };
 
 IconData _sourceIcon(String s) => switch (s) {
       'twilio' => Icons.support_agent_outlined,
       'phone_recording' => Icons.phone_in_talk_outlined,
+      'voice_note' => Icons.graphic_eq,
       _ => Icons.mic_none_outlined,
     };
 

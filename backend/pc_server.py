@@ -42,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import agent_tools  # noqa: E402
 import agent_brief  # noqa: E402
 import call_archive  # noqa: E402
+import dialogue_intel  # noqa: E402
 import stt as call_stt  # noqa: E402
 
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
@@ -145,6 +146,7 @@ def _default_state() -> dict[str, Any]:
         "appointments": [],
         "goals": [],
         "reminders": [],
+        "dialogues": {},
         "lifestyle_memory": {
             "hour_histogram": {},
             "frequent_contacts": {},
@@ -609,6 +611,151 @@ def _book_appointment(
     return row
 
 
+def _slot_is_free(st: dict[str, Any], start_iso: str, minutes: int = 30) -> bool:
+    """True when the time is in the future, outside sleeping hours and does not clash with an appointment."""
+    try:
+        start_dt = datetime.fromisoformat(start_iso)
+    except ValueError:
+        return False
+    if start_dt <= datetime.now():
+        return False
+    prof = st.get("profile", {})
+    if _is_in_sleep_hours(start_dt, str(prof.get("sleep_start", "23:00")), str(prof.get("sleep_end", "07:00"))):
+        return False
+    end_dt = start_dt + timedelta(minutes=minutes)
+    for a in st.get("appointments", []):
+        try:
+            if start_dt < datetime.fromisoformat(str(a.get("end_iso", ""))) and end_dt > datetime.fromisoformat(str(a.get("start_iso", ""))):
+                return False
+        except ValueError:
+            continue
+    return True
+
+
+def _dialogue_key(number: str, name: str) -> str:
+    digits = re.sub(r"\D", "", number or "")
+    if len(digits) >= 7:
+        return digits[-9:]
+    return _sender_key(name, number) or (name or "").strip().lower()
+
+
+def _dialogue_message_locked(st: dict[str, Any], body: dict[str, Any]) -> dict[str, Any]:
+    """A caller answered the missed-call message: understand it, offer or book a time, note a callback.
+
+    Returns {"reply": str (empty = do not answer), "action": ..., "appointment_id": int|None}.
+    Caller must hold STATE_LOCK and save the state.
+    """
+    chan = str(body.get("channel", "whatsapp"))
+    sname = str(body.get("sender_name", "")).strip() or "Unknown"
+    number = str(body.get("sender_address", "") or body.get("number", ""))
+    text = str(body.get("body", "")).strip()
+    ext_id = str(body.get("external_id", ""))
+    mode = str(body.get("mode", "auto")).strip().lower()
+    out: dict[str, Any] = {"reply": "", "action": "none", "appointment_id": None, "mode": mode}
+    if not text or mode == "off":
+        return out
+    now = datetime.now()
+    key = _dialogue_key(number, sname)
+    dlg = st.setdefault("dialogues", {}).setdefault(
+        key, {"key": key, "name": sname, "number": number, "channel": chan, "state": "open", "offered": [],
+              "ever_offered": [], "rounds": 0, "turns": [], "opened_at": now.isoformat(timespec="seconds")},
+    )
+    try:
+        if now - datetime.fromisoformat(str(dlg.get("updated_at") or dlg["opened_at"])) > timedelta(hours=24):
+            dlg.update(state="open", offered=[], rounds=0, ever_offered=[])  # a new conversation
+    except ValueError:
+        pass
+    dlg.update(name=sname, number=number or dlg.get("number", ""), channel=chan)
+    free = _find_free_slots(st, days=6)
+    res = dialogue_intel.plan(dlg, text, now, free, lambda iso: _slot_is_free(st, iso), name=sname if not re.fullmatch(r"[+\d\s\-()]+", sname) else "")
+    action = str(res.get("action", "none"))
+    dlg["turns"] = (dlg.get("turns") or [])[-11:] + [{"from": "them", "text": text[:300], "at": now.isoformat(timespec="seconds")}]
+    dlg["updated_at"] = now.isoformat(timespec="seconds")
+    if action == "none":
+        out["intent"] = res.get("intent")
+        return out  # an ordinary message: the normal inbox analysis handles it
+
+    row = _ingest_message_locked(st, chan=chan, sname=sname, saddr=number or sname, subj="", text=text, ext_id=ext_id, use_ai=False)
+    if row.get("ignored"):
+        return out
+    # The earlier "waiting for them" item is settled by this reply.
+    old_id = dlg.pop("wait_row", None)
+    if old_id:
+        for m in st["messages"]:
+            if m.get("id") == old_id and m.get("action_owner") == "them":
+                m.update(action_owner="none", status="done")
+    ar = bool(res.get("ar"))
+    reply = str(res.get("reply") or "")
+    slot = str(res.get("slot") or "")
+    auto = mode == "auto"
+    appt = None
+    if action == "book":
+        if auto:
+            appt = _book_appointment(st, f"Appointment with {sname}" if not ar else f"موعد مع {sname}", sname, slot, source="dialogue")
+            if appt is None:  # taken in the meantime: offer other times instead
+                again = dialogue_intel.pick_offer_slots(free, now, exclude=set(dlg.get("ever_offered") or []))
+                if again:
+                    action, reply = "offer", dialogue_intel.offer_text(sname, again, ar, again=True)
+                    res["slots"] = again
+                else:
+                    action, reply = "handover", dialogue_intel.handover_text(sname, ar)
+        else:
+            reply = dialogue_intel.offer_text(sname, [slot], ar)
+    if action == "offer":
+        slots = list(res.get("slots") or [])
+        dlg.update(state="offered", offered=slots, rounds=int(dlg.get("rounds") or 0) + 1)
+        dlg["ever_offered"] = list(dict.fromkeys((dlg.get("ever_offered") or []) + slots))[-12:]
+    elif action == "book" and appt:
+        dlg.update(state="booked", offered=[], appt_id=appt["id"])
+        row["appointment_id"] = appt["id"]
+    elif action == "callback":
+        dlg.update(state="callback", offered=[])
+    elif action == "handover":
+        dlg.update(state="handover", offered=[])
+    # clarify keeps the offer open
+
+    label = {"offer": "Asked for an appointment", "book": "Chose a time", "callback": "Asked for a call back",
+             "clarify": "Replied to the offered times", "handover": "Asked for an appointment"}.get(action, "Replied")
+    wants_slot = slot and dialogue_intel.fmt_slot(slot, False)
+    if action == "book" and appt:
+        row.update(intent_type="meeting_request", action_required=0, action_owner="none", priority="attention",
+                   needs_summary=f"Appointment booked: {wants_slot}",
+                   analysis=f"{sname} asked for an appointment and chose {wants_slot}. Booked in your calendar and confirmed to them.")
+    elif action == "book":  # ask mode: the owner confirms
+        row.update(intent_type="meeting_request", action_required=1, action_owner="me", priority="action_needed",
+                   needs_summary=f"Confirm appointment with {sname}: {wants_slot}",
+                   analysis=f"{sname} wants an appointment at {wants_slot}. It is free in your calendar. Reply to confirm.")
+    elif action == "offer":
+        names = ", ".join(dialogue_intel.fmt_slot(x, False) for x in (res.get("slots") or []))
+        row.update(intent_type="meeting_request", action_required=0 if auto else 1, action_owner="them" if auto else "me",
+                   priority="attention" if auto else "action_needed",
+                   needs_summary=(f"Waiting for {sname} to pick a time" if auto else f"{sname} wants an appointment: send the times"),
+                   analysis=f"{sname} asked for an appointment. " + (f"Offered: {names}. Waiting for their choice." if auto else f"Suggested times: {names}."))
+    elif action == "clarify":
+        row.update(intent_type="meeting_request", action_required=0, action_owner="them", priority="attention",
+                   needs_summary=f"Waiting for {sname} to pick a time",
+                   analysis=f"{sname} replied but did not clearly pick one of the offered times. Asked them to choose.")
+    elif action == "callback":
+        when = dialogue_intel._when_phrase(str(res.get("when_date") or ""), str(res.get("when_time") or ""), False, now)
+        row.update(intent_type="callback_request", action_required=1, action_owner="me", priority="action_needed",
+                   needs_summary=f"Call {sname} back" + (f" ({when})" if when else " soon"),
+                   analysis=f"{sname} asked you to call back" + (f" {when}" if when else "") + ". Acknowledged automatically.")
+        if res.get("when_date") and res.get("when_time"):
+            _book_appointment(st, f"Call {sname} back", sname, f"{res['when_date']}T{res['when_time']}", source="callback", duration_minutes=15)
+    else:  # handover
+        row.update(intent_type="meeting_request", action_required=1, action_owner="me", priority="action_needed",
+                   needs_summary=f"{sname} wants an appointment: no suitable time found",
+                   analysis=f"{sname} asked for an appointment but none of the offered times worked. Reply to arrange one.")
+    row["suggested_reply"] = reply if not auto else ""
+    row["dialogue_state"] = dlg["state"]
+    if row.get("action_owner") == "them":
+        dlg["wait_row"] = row["id"]
+    if auto and reply:
+        dlg["turns"].append({"from": "me", "text": reply[:300], "at": now.isoformat(timespec="seconds")})
+    out.update(action=action, reply=reply if auto else "", appointment_id=appt["id"] if appt else None, intent=res.get("intent"))
+    return out
+
+
 def _is_addressed_to_other(to_header: str, cc_header: str, body: str, owner_name: str, owner_email: str) -> bool:
     name_l = owner_name.strip().lower()
     first = name_l.split()[0] if name_l else ""
@@ -804,6 +951,13 @@ def _classify_message(
     }
 
 
+# Someone else says they will do something: the owner is waiting on them.
+_PROMISE_RX = re.compile(
+    r"\b(i will|i'll|we will|we'll|i am going to|will send|will get back|will revert|will let you know|will call you|will share|"
+    r"working on it|on it|will update you)\b|سأرسل|سارسل|راح ارسل|بنرسل|سنرسل|بنرد|سنرد|راجع لك|سأعود|سأتواصل|بتواصل معك|بخبرك|سأخبرك"
+)
+
+
 def _ingest_message_locked(
     st: dict[str, Any],
     *,
@@ -893,13 +1047,15 @@ def _ingest_message_locked(
         "attention = useful information from a real person or an important account notice (security, payment, appointment) that needs no reply; "
         "not_important = marketing, promotions, newsletters, social or app notifications, routine receipts, bulk mail, CC/FYI. "
         "Marketing and promotional mail is NEVER attention or higher, even when it says urgent or limited time.\n"
-        "3. If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if asking to meet without picking a time, offer 2-3 available slots in suggested_reply.\n"
-        "4. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options.\n"
+        "3. Use intent_type meeting_request ONLY when the sender clearly asks to meet, book or schedule something. A past meeting, meeting notes, a link, an invitation to a webinar, or a question about an existing meeting is NOT a meeting_request. "
+        "If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if asking to meet without picking a time, offer 2-3 available slots in suggested_reply.\n"
+        "4. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options. "
+        "action_owner = who must act next: me = the owner must do or answer something; them = the sender (or someone else) promised or must still do something and the owner is just waiting; none = nobody needs to act.\n"
         f"5. {lang_rule} Never write generic filler.\n"
         f"6. {agent_tools.WRITING_GUIDE}\n\n"
         'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
         '"priority":"critical|action_needed|attention|not_important",'
-        '"chosen_slot_iso":"","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
+        '"chosen_slot_iso":"","action_owner":"me|them|none","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
     )
     # Another request may have stored the same message while the AI was busy.
     found = _find_dupe()
@@ -928,6 +1084,16 @@ def _ingest_message_locked(
     intent = str(parsed_ai.get("intent_type") or "general")
     needs_summary = str(parsed_ai.get("needs_summary") or text[:140])
     chosen_slot = str(parsed_ai.get("chosen_slot_iso") or "").strip()
+    # The AI sometimes sees an appointment where there is none: only trust it when the words ask for one.
+    explicit = dialogue_intel.detect_intent(text, offered=bool(chosen_slot)) if kind == "human" else {"intent": "other"}
+    if intent == "meeting_request" and explicit["intent"] not in ("appointment", "select"):
+        intent = "response_needed" if action_req else "general"
+    if explicit["intent"] not in ("appointment", "select"):
+        chosen_slot = ""
+    owner_raw = str(parsed_ai.get("action_owner") or "").strip().lower()
+    if owner_raw not in ("me", "them", "none"):
+        owner_raw = "me" if action_req else ("them" if _PROMISE_RX.search(text.lower()) else "none")
+    action_owner = owner_raw
 
     if kind in ("marketing", "commercial", "automated", "automated_important"):
         action_req = False
@@ -946,10 +1112,12 @@ def _ingest_message_locked(
             "automated": "إشعار آلي",
             "automated_important": "إشعار آلي يستحق النظر (أمان أو دفع أو رمز أو دعوة)",
         }[kind]
+        action_owner = "none"
         analysis = f"{label_ar} — لا حاجة للرد." if is_msg_ar else f"{label_en} — no reply needed."
         needs_summary = (subj or text[:140])[:140]
     elif addressed_other:
         action_req = False
+        action_owner = "none"
         priority = "not_important"
         analysis = f"Not addressed directly to {owner} (CC or for another recipient) — FYI only. {analysis}"
     elif chosen_slot:
@@ -974,6 +1142,7 @@ def _ingest_message_locked(
         "intent_type": intent,
         "needs_summary": needs_summary,
         "transcript": "",
+        "action_owner": "me" if action_req else ("them" if action_owner == "them" else "none"),
     }
     if kind == "human":
         # The sender asks for a presentation / spreadsheet / report: offer ready prompts for Claude and Gemini.
@@ -1511,6 +1680,47 @@ def _archive_twilio_done(call_sid: str) -> None:
         _save_state(st)
 
 
+_VOICE_PLACEHOLDER_RX = re.compile(r"🎤|voice message|رسالة صوتية|رساله صوتيه|\bptt\b|\baudio\b|🎧", re.IGNORECASE)
+
+
+def _archive_on_voice_note(rec: dict[str, Any]) -> None:
+    """A WhatsApp voice note has been turned into text: replace the "🎤 Voice message" placeholder in the Inbox with the
+    real words, so the normal triage (priority, who must act, suggested reply, appointment) runs on what was said."""
+    text = str(rec.get("text", "")).strip()
+    if len(text) < 3:
+        return
+    number = str(rec.get("caller_number", "")).strip()
+    name = str(rec.get("caller_name", "")).strip() or number or "WhatsApp contact"
+    addr = number or name
+    with STATE_LOCK:
+        st = _load_state()
+        now = datetime.now()
+        keep = []
+        for m in st["messages"]:
+            body = str(m.get("body", ""))
+            try:
+                age = (now - datetime.fromisoformat(str(m.get("received_at", "")))).total_seconds()
+            except ValueError:
+                age = 1e9
+            if (
+                str(m.get("channel", "")).lower() == "whatsapp"
+                and str(m.get("status", "")) == "unread"
+                and str(m.get("sender_name", "")).strip().lower() == name.lower()
+                and len(body) < 60
+                and _VOICE_PLACEHOLDER_RX.search(body)
+                and 0 <= age < 1800
+            ):
+                continue  # the placeholder captured from the notification
+            keep.append(m)
+        st["messages"] = keep
+        row = _ingest_message_locked(
+            st, chan="whatsapp", sname=name, saddr=addr, subj="Voice message", text=text, ext_id=f"voicenote:{rec.get('id', '')}",
+        )
+        if isinstance(row, dict) and row.get("id"):
+            row["transcript"] = text
+        _save_state(st)
+
+
 def _call_archive() -> Any:
     global _ARCHIVE
     with _ARCHIVE_LOCK:
@@ -1520,6 +1730,7 @@ def _call_archive() -> Any:
             host.owner_and_terms = _archive_owner_terms
             host.twilio_pending = _archive_twilio_pending
             host.twilio_done = _archive_twilio_done
+            host.on_voice_note = _archive_on_voice_note
             _ARCHIVE = call_archive.Archive(DATA_DIR, host)
             _ARCHIVE.start()
         return _ARCHIVE
@@ -1741,6 +1952,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                         if "priority" in body and body["priority"] in ("critical", "action_needed", "attention", "not_important"):
                             m["priority"] = body["priority"]
                             m["action_required"] = 1 if body["priority"] in ("critical", "action_needed") else 0
+                            if m["action_required"]:
+                                m["action_owner"] = "me"
                         if "status" in body and body["status"] in ("unread", "done", "replied", "archived"):
                             m["status"] = body["status"]
                         _save_state(st)
@@ -2021,6 +2234,12 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 )
                 _save_state(st)
                 self._send_json(200, row)
+                return
+
+            if path == "/dialogue/message":
+                res = _dialogue_message_locked(st, body)
+                _save_state(st)
+                self._send_json(200, res)
                 return
 
             if path == "/messages/ingest-voice":
