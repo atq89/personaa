@@ -138,6 +138,10 @@ def build_brief(
 
     # ---- messages that need the owner
     unread = [m for m in st.get("messages", []) if m.get("status") == "unread"]
+    # Items where someone else must act (they promised something, or we offered times and wait for their choice)
+    # are shown apart: they are not "needs you".
+    waiting = sorted((m for m in unread if m.get("action_owner") == "them"), key=lambda m: str(m.get("received_at", "")), reverse=True)
+    unread = [m for m in unread if m.get("action_owner") != "them"]
     by_prio: dict[str, list[dict[str, Any]]] = {k: [] for k in _PRIO_RANK}
     for m in unread:
         by_prio.setdefault(str(m.get("priority") or "attention"), []).append(m)
@@ -145,7 +149,7 @@ def build_brief(
         by_prio[k].sort(key=lambda m: str(m.get("received_at", "")), reverse=True)
     crit, act, att = by_prio["critical"], by_prio["action_needed"], by_prio["attention"]
     low = len(by_prio["not_important"])
-    counts.update(critical=len(crit), action_needed=len(act), attention=len(att), low=low)
+    counts.update(critical=len(crit), action_needed=len(act), attention=len(att), low=low, waiting_on_others=len(waiting))
 
     def msg_line(m: dict[str, Any]) -> tuple[str, str]:
         who = _clip(re.sub(r"<[^>]+>", "", str(m.get("sender_name") or "")).strip() or "?", 30)
@@ -245,7 +249,7 @@ def build_brief(
     speech.append(head)
 
     if urgent_written:
-        lines.append(("⚠ يحتاج انتباهك الآن:" if ar else "⚠ Needs you now:"))
+        lines.append(("⚠ عليك أنت الآن:" if ar else "⚠ Needs you now:"))
         lines.extend(urgent_written)
         sp_parts: list[str] = []
         if crit:
@@ -257,6 +261,14 @@ def build_brief(
         speech.append(" ".join(sp_parts))
     else:
         say("لا توجد رسائل حرجة أو تحتاج إجراء." if ar else "No critical messages and nothing needs action.")
+    if waiting:
+        lines.append(("⏳ بانتظار الآخرين" if ar else "⏳ Waiting on others") + f" ({len(waiting)}):")
+        for m in waiting[:max_items]:
+            lines.append("  - " + msg_line(m)[0])
+        if len(waiting) > max_items:
+            lines.append((f"  - و{len(waiting) - max_items} أخرى") if ar else f"  - +{len(waiting) - max_items} more")
+        items = ("؛ " if ar else "; ").join(msg_line(m)[1] for m in waiting[:2])
+        speech.append((f"بانتظار ردّ الآخرين: {items}." if ar else f"Waiting on others: {items}."))
     if att:
         lines.append(("• للعلم" if ar else "• For your information") + f" ({len(att)}):")
         for m in att[:max_items]:

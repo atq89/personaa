@@ -9,6 +9,7 @@ import '../services/api_client.dart';
 import '../services/app_i18n.dart';
 import '../services/auto_sync_service.dart';
 import '../services/device_bridge.dart';
+import '../services/dialogue_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 import '../services/wake_word_bridge.dart';
@@ -71,6 +72,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _vaExact = true;
   bool _vaBattery = true;
   bool _arEnabled = false;
+  String _dialogueMode = 'auto'; // auto | ask | off
   bool _arAccessibility = false;
   bool _arCallLog = false;
   bool _arSms = false;
@@ -128,6 +130,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
       final quiet = await AutoSyncService.isQuietHoursEnabled();
       final openAiVoice = await VoiceService.getOpenAiVoice();
       final savedEngine = await VoiceService.getEngine();
+      final dialogueMode = await DialogueBridge.mode();
       final voicePhrase = await VoiceAssistant.getPassphrase();
       final speechLang = (prefs.getString('speech_lang') ?? '').trim();
       bool notifOk = false;
@@ -184,6 +187,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _arMessageCtrl.text = savedMsg.isNotEmpty ? savedMsg : _defaultMissedCallMessage();
         _perms = perms;
         _openAiVoice = openAiVoice;
+        _dialogueMode = dialogueMode;
         _voiceEngine = savedEngine.isNotEmpty
             ? savedEngine
             : (!widget.api.isStandalone ? 'pc' : (p.openaiApiKeySet ? 'openai' : 'phone'));
@@ -272,6 +276,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await VoiceService.setEngine(_voiceEngine);
       await WakeWordBridge.pushConfig(widget.api); // "Hi Personaa" uses the same voice
+      await DialogueBridge.setMode(_dialogueMode);
+      await DialogueBridge.push(widget.api);
       await AutoSyncService.setQuietHoursEnabled(_quietHours);
       await widget.api.local.notifications.setVoiceConfig(
         voice: _voiceEnabled,
@@ -1062,6 +1068,29 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 _onAutoReplyToggled,
               ),
               _field(_arMessageCtrl, AppI18n.t('Reply message', 'نص الرد'), lines: 3),
+              const SizedBox(height: 4),
+              DropdownButtonFormField<String>(
+                initialValue: _dialogueMode,
+                isExpanded: true,
+                decoration: InputDecoration(labelText: AppI18n.t('When the caller answers', 'عندما يرد المتصل')),
+                items: [
+                  DropdownMenuItem(value: 'auto', child: Text(AppI18n.t('Talk to them and book times by itself', 'يحاورهم ويحجز المواعيد تلقائياً'))),
+                  DropdownMenuItem(value: 'ask', child: Text(AppI18n.t('Prepare the reply, I send it', 'يجهّز الرد وأرسله أنا'))),
+                  DropdownMenuItem(value: 'off', child: Text(AppI18n.t('Do nothing (inbox only)', 'لا شيء (الوارد فقط)'))),
+                ],
+                onChanged: (v) => setState(() => _dialogueMode = v ?? 'auto'),
+              ),
+              Padding(
+                padding: const EdgeInsets.only(top: 6, bottom: 6),
+                child: Text(
+                  widget.api.isStandalone
+                      ? AppI18n.t('This needs the PC server (it understands the replies). Connect it first.', 'يحتاج خادم الكمبيوتر (هو من يفهم الردود). اربطه أولاً.')
+                      : AppI18n.t(
+                          'If they ask for an appointment: offers 3 free times, books the one they pick and confirms. If they ask for a call back: adds it to your actions. Other messages are never answered.',
+                          'إذا طلبوا موعداً: يعرض 3 أوقات متاحة ويحجز ما يختارونه ويؤكد. إذا طلبوا اتصالاً: يضيفه لمهامك. الرسائل الأخرى لا يُرد عليها.'),
+                  style: TextStyle(fontSize: 12.5, color: Theme.of(context).colorScheme.onSurfaceVariant),
+                ),
+              ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: Icon(_arAccessibility ? Icons.check_circle : Icons.error_outline,

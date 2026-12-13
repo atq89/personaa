@@ -8,6 +8,7 @@ import '../models/assistant_models.dart';
 import 'api_client.dart';
 import 'app_i18n.dart';
 import 'call_recording_sync.dart';
+import 'dialogue_bridge.dart';
 import 'device_bridge.dart';
 import 'voice_service.dart';
 import 'wake_word_bridge.dart';
@@ -263,6 +264,7 @@ class AutoSyncService with WidgetsBindingObserver {
     await _syncNativeVoice();
     try {
       await WakeWordBridge.sync(api);
+      await DialogueBridge.push(api);
     } catch (_) {}
 
     // 1. Spoken + notification reminders 15 min & 5 min before appointments

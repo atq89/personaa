@@ -477,6 +477,10 @@ class _InboxScreenState extends State<InboxScreen> {
         if (m.status == 'archived') return false;
         if (_priorityFilter == 'done') {
           if (m.status == 'unread') return false;
+        } else if (_priorityFilter == 'mine') {
+          if (m.status != 'unread' || m.actionOwner != 'me') return false;
+        } else if (_priorityFilter == 'them') {
+          if (m.status != 'unread' || m.actionOwner != 'them') return false;
         } else if (_priorityFilter != 'all' && m.priority != _priorityFilter) {
           return false;
         }
@@ -692,7 +696,11 @@ class _InboxScreenState extends State<InboxScreen> {
                   const SizedBox(height: 6),
                   Row(
                     children: [
-                      if (m.status == 'replied')
+                      if (m.status == 'unread' && m.actionOwner == 'them')
+                        Pill(AppI18n.t('Waiting on them', 'بانتظارهم'), color: const Color(0xFF6A1B9A), icon: Icons.hourglass_bottom)
+                      else if (m.status == 'unread' && m.actionOwner == 'me' && m.actionRequired)
+                        Pill(AppI18n.t('Needs you', 'عليك أنت'), color: const Color(0xFFEF6C00), icon: Icons.person_outline)
+                      else if (m.status == 'replied')
                         Pill(AppI18n.t('Replied', 'تم الرد'), color: const Color(0xFF2E7D32), icon: Icons.check)
                       else if (m.status == 'done')
                         Pill(AppI18n.t('Done', 'منجز'), color: cs.outline, icon: Icons.done_all)
@@ -824,6 +832,8 @@ class _InboxScreenState extends State<InboxScreen> {
                 children: [
                   for (final opt in [
                     ('all', AppI18n.t('All', 'الكل'), _messages.where((m) => m.status != 'archived').length),
+                    ('mine', AppI18n.t('Needs me', 'عليّ أنا'), _messages.where((m) => m.status == 'unread' && m.actionOwner == 'me').length),
+                    ('them', AppI18n.t('Waiting on others', 'بانتظار الآخرين'), _messages.where((m) => m.status == 'unread' && m.actionOwner == 'them').length),
                     ('critical', Ui.priorityLabel('critical'), counts['critical']!),
                     ('action_needed', Ui.priorityLabel('action_needed'), counts['action_needed']!),
                     ('attention', Ui.priorityLabel('attention'), counts['attention']!),

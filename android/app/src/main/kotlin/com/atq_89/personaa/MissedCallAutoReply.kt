@@ -226,7 +226,14 @@ object MissedCallAutoReply {
         if (now - p.getLong(key, 0L) < COOLDOWN_MS) return
         p.edit().putLong(key, now).apply()
         dispatch(ctx, number, message(ctx))
+        // If the caller answers on WhatsApp / SMS, Personaa continues the conversation (see Dialogue).
+        Dialogue.openThread(ctx, number, Dialogue.lookupName(ctx, number))
     }
+
+    /** Sends a message to a number the same way as the missed-call reply (WhatsApp by accessibility, SMS, or tap to send). */
+    fun sendTo(ctx: Context, number: String, text: String) = dispatch(ctx, number, text)
+
+    fun sendSmsPublic(ctx: Context, number: String, text: String): Boolean = sendSms(ctx, number, text)
 
     private fun dispatch(ctx: Context, number: String, text: String) {
         if (AutoReplyAccessibilityService.instance == null) {

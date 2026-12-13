@@ -132,6 +132,8 @@ class AssistantMessage {
   final String needsSummary;
   final String transcript;
   final String priority;
+  /// Who must act next: 'me' (the owner), 'them' (someone else; the owner is waiting) or 'none'.
+  final String actionOwner;
   /// Ready-made Claude/Gemini prompts when the sender asks for a document (PC mode).
   final List<Map<String, String>> docPrompts;
 
@@ -151,8 +153,10 @@ class AssistantMessage {
     this.needsSummary = '',
     this.transcript = '',
     String? priority,
+    String? actionOwner,
     this.docPrompts = const [],
-  }) : priority = priority ??
+  })  : actionOwner = actionOwner ?? (actionRequired ? 'me' : 'none'),
+        priority = priority ??
             (actionRequired
                 ? (intentType == 'problem_reported' ? 'critical' : 'action_needed')
                 : 'not_important');
@@ -182,6 +186,9 @@ class AssistantMessage {
       needsSummary: _s(json['needs_summary'], ''),
       transcript: _s(json['transcript'], ''),
       priority: computedPriority,
+      actionOwner: const ['me', 'them', 'none'].contains(_s(json['action_owner'], ''))
+          ? _s(json['action_owner'], '')
+          : (actionReq ? 'me' : 'none'),
       docPrompts: [
         if (json['doc_prompts'] is List)
           for (final e in json['doc_prompts'] as List)
