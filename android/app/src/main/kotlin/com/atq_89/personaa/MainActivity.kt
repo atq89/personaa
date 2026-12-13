@@ -381,6 +381,49 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                             result.success(false)
                         }
                     }
+                    "requestIgnoreBattery" -> {
+                        // Asks Android to let Personaa run unrestricted in the background; falls back to the full list.
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))
+                            )
+                            result.success(true)
+                        } catch (_: Exception) {
+                            try {
+                                startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                                result.success(true)
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
+                        }
+                    }
+                    "dataSaverStatus" -> {
+                        // "off" = Data Saver is off, "allowed" = Data Saver is on but Personaa may use data, "restricted" = blocked.
+                        val st = try {
+                            val cm = getSystemService(CONNECTIVITY_SERVICE) as android.net.ConnectivityManager
+                            when (cm.restrictBackgroundStatus) {
+                                android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_ENABLED -> "restricted"
+                                android.net.ConnectivityManager.RESTRICT_BACKGROUND_STATUS_WHITELISTED -> "allowed"
+                                else -> "off"
+                            }
+                        } catch (_: Throwable) { "off" }
+                        result.success(st)
+                    }
+                    "openDataSaverException" -> {
+                        try {
+                            startActivity(
+                                Intent(Settings.ACTION_IGNORE_BACKGROUND_DATA_RESTRICTIONS_SETTINGS, Uri.parse("package:$packageName"))
+                            )
+                            result.success(true)
+                        } catch (_: Exception) {
+                            try {
+                                startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
+                                result.success(true)
+                            } catch (_: Exception) {
+                                result.success(false)
+                            }
+                        }
+                    }
                     "wakeSetConfig" -> {
                         @Suppress("UNCHECKED_CAST")
                         val m = (call.arguments as? Map<String, Any?>) ?: emptyMap()

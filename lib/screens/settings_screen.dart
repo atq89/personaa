@@ -35,7 +35,7 @@ class SettingsScreen extends StatefulWidget {
   State<SettingsScreen> createState() => _SettingsScreenState();
 }
 
-class _SettingsScreenState extends State<SettingsScreen> {
+class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObserver {
   static const MethodChannel _native = MethodChannel('personal_assistant/notifications');
 
   final _nameCtrl = TextEditingController();
@@ -71,6 +71,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
   bool _screeningEnabled = false;
   bool _vaExact = true;
   bool _vaBattery = true;
+  String _dataSaver = 'off'; // off | allowed | restricted
   bool _arEnabled = false;
   String _dialogueMode = 'auto'; // auto | ask | off
   bool _arAccessibility = false;
@@ -101,11 +102,34 @@ class _SettingsScreenState extends State<SettingsScreen> {
     super.initState();
     _backendCtrl.text = widget.api.baseUrl;
     _tokenCtrl.text = widget.api.apiToken;
+    WidgetsBinding.instance.addObserver(this);
     _load();
+  }
+
+  /// Coming back from an Android settings page: re-check battery and Data Saver so the tick updates.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _refreshKeepAlive();
+  }
+
+  Future<void> _refreshKeepAlive() async {
+    var battery = true;
+    var saver = 'off';
+    try {
+      final st = await _native.invokeMapMethod<String, dynamic>('getVoiceAlarmStatus');
+      battery = st?['ignoringBattery'] != false;
+      saver = (await _native.invokeMethod<String>('dataSaverStatus')) ?? 'off';
+    } catch (_) {}
+    if (!mounted) return;
+    setState(() {
+      _vaBattery = battery;
+      _dataSaver = saver;
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     for (final c in [
       _nameCtrl, _emailCtrl, _phoneCtrl, _cityCtrl, _countryCtrl, _backendCtrl, _tokenCtrl,
       _confidentialCtrl, _voicePhraseCtrl, _geminiCtrl, _openAiCtrl, _emailUserCtrl, _emailPassCtrl,
@@ -146,6 +170,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         vaExact = st?['exactAllowed'] != false;
         vaBattery = st?['ignoringBattery'] != false;
       } catch (_) {}
+      var dataSaver = 'off';
+      try {
+        dataSaver = (await _native.invokeMethod<String>('dataSaverStatus')) ?? 'off';
+      } catch (_) {}
       final perms = await widget.device.getPermissionStatuses();
       // If the profile cannot be loaded we must NOT show an empty form:
       // saving it would overwrite the real profile with blanks.
@@ -178,6 +206,7 @@ class _SettingsScreenState extends State<SettingsScreen> {
         _screeningEnabled = screening;
         _vaExact = vaExact;
         _vaBattery = vaBattery;
+        _dataSaver = dataSaver;
         _arEnabled = ar['enabled'] == true;
         _arAccessibility = ar['accessibilityEnabled'] == true;
         _arCallLog = ar['callLogGranted'] == true;
@@ -1109,6 +1138,18 @@ class _SettingsScreenState extends State<SettingsScreen> {
                   child: Text(AppI18n.t('Open', 'فتح')),
                 ),
               ),
+              Align(
+                alignment: AlignmentDirectional.centerStart,
+                child: TextButton.icon(
+                  onPressed: () async {
+                    try {
+                      await _native.invokeMethod('openAppDetailsSettings');
+                    } catch (_) {}
+                  },
+                  icon: const Icon(Icons.lock_open_outlined, size: 18),
+                  label: Text(AppI18n.t('Allow restricted settings (opens App info)', 'السماح بالإعدادات المقيدة (يفتح معلومات التطبيق)')),
+                ),
+              ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: Icon(_arCallLog ? Icons.check_circle : Icons.error_outline,
@@ -1160,6 +1201,77 @@ class _SettingsScreenState extends State<SettingsScreen> {
                 : AppI18n.t('Some access is missing', 'بعض الصلاحيات ناقصة'),
             ok: missingPerms == 0 && _notifAccessEnabled && _screeningEnabled,
             children: [
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.lock_open_outlined, color: Color(0xFFEF6C00)),
+                title: Text(AppI18n.t('Allow restricted settings', 'السماح بالإعدادات المقيدة')),
+                subtitle: Text(AppI18n.t(
+                  'Android blocks message reading and automatic sending for apps installed outside the Play Store until you allow it: '
+                      'App info → ⋮ (top right) → Allow restricted settings. The ⋮ appears after you first try to turn the access on.',
+                  'يمنع أندرويد قراءة الرسائل والإرسال التلقائي للتطبيقات المثبتة من خارج متجر بلاي حتى تسمح بذلك: '
+                      'معلومات التطبيق ← ⋮ (أعلى اليمين) ← السماح بالإعدادات المقيدة. تظهر ⋮ بعد أن تحاول تشغيل الوصول أول مرة.',
+                )),
+                trailing: TextButton(
+                  onPressed: () async {
+                    try {
+                      await _native.invokeMethod('openAppDetailsSettings');
+                    } catch (_) {}
+                  },
+                  child: Text(AppI18n.t('Open', 'فتح')),
+                ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(_vaBattery ? Icons.check_circle : Icons.error_outline,
+                    color: _vaBattery ? const Color(0xFF2E7D32) : const Color(0xFFEF6C00)),
+                title: Text(AppI18n.t('Unrestricted battery', 'البطارية بلا قيود')),
+                subtitle: Text(_vaBattery
+                    ? AppI18n.t('Allowed: Personaa can keep listening, syncing and speaking in the background.',
+                        'مسموح: يستطيع بيرسونا الاستماع والمزامنة والنطق في الخلفية.')
+                    : AppI18n.t('Needed so Android does not stop the wake word, call replies and syncing. Samsung: also Settings → Battery → Background usage limits → Never sleeping apps.',
+                        'مطلوب كي لا يوقف أندرويد كلمة التنبيه وردود المكالمات والمزامنة. سامسونج: وأيضاً الإعدادات ← البطارية ← حدود الاستخدام في الخلفية ← التطبيقات التي لا تنام.')),
+                trailing: _vaBattery
+                    ? null
+                    : TextButton(
+                        onPressed: () async {
+                          try {
+                            await _native.invokeMethod('requestIgnoreBattery');
+                          } catch (_) {}
+                        },
+                        child: Text(AppI18n.t('Allow', 'سماح')),
+                      ),
+              ),
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: Icon(_dataSaver == 'restricted' ? Icons.error_outline : Icons.check_circle,
+                    color: _dataSaver == 'restricted' ? const Color(0xFFEF6C00) : const Color(0xFF2E7D32)),
+                title: Text(AppI18n.t('Use data while Data Saver is on', 'استخدام البيانات أثناء توفير البيانات')),
+                subtitle: Text(_dataSaver == 'restricted'
+                    ? AppI18n.t('Data Saver is blocking Personaa in the background. Allow it, or messages, calls and reminders will not sync on mobile data.',
+                        'توفير البيانات يمنع بيرسونا في الخلفية. اسمح له وإلا لن تتم مزامنة الرسائل والمكالمات والتذكيرات على بيانات الجوال.')
+                    : _dataSaver == 'allowed'
+                        ? AppI18n.t('Allowed: Personaa still works in the background when Data Saver is on.',
+                            'مسموح: يعمل بيرسونا في الخلفية حتى مع تشغيل توفير البيانات.')
+                        : AppI18n.t('Data Saver is off, so nothing is blocked. If you turn it on later, allow Personaa here.',
+                            'توفير البيانات متوقف فلا شيء محظور. إذا شغّلته لاحقاً فاسمح لبيرسونا هنا.')),
+                trailing: _dataSaver == 'restricted'
+                    ? TextButton(
+                        onPressed: () async {
+                          try {
+                            await _native.invokeMethod('openDataSaverException');
+                          } catch (_) {}
+                        },
+                        child: Text(AppI18n.t('Allow', 'سماح')),
+                      )
+                    : TextButton(
+                        onPressed: () async {
+                          try {
+                            await _native.invokeMethod('openDataSaverException');
+                          } catch (_) {}
+                        },
+                        child: Text(AppI18n.t('Open', 'فتح')),
+                      ),
+              ),
               ListTile(
                 contentPadding: EdgeInsets.zero,
                 leading: Icon(_notifAccessEnabled ? Icons.check_circle : Icons.error_outline,

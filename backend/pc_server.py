@@ -1013,7 +1013,9 @@ def _ingest_message_locked(
     owner = str(prof.get("name", "User"))
     owner_email = str(prof.get("email", ""))
     addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
-    slots = _find_free_slots(st, days=3) if use_ai else []
+    # Free times are only shown to the AI when the sender really asks to meet; otherwise it starts offering appointments to everyone.
+    wants_meeting = kind == "human" and dialogue_intel.detect_intent(text, offered=False)["intent"] == "appointment"
+    slots = _find_free_slots(st, days=3) if (use_ai and wants_meeting) else []
     is_msg_ar = bool(re.search(r"[\u0600-\u06FF]", f"{subj} {text}"))
     clean_person = re.sub(r"<[^>]+>", "", sname).lstrip("~").strip()
     has_person_name = bool(clean_person) and not re.fullmatch(r"[\+\d\s\-()]+", clean_person) and clean_person.lower() != "unknown"
@@ -1034,28 +1036,39 @@ def _ingest_message_locked(
 
     ai_raw = None if not use_ai else ollama_chat_unlocked(
         st,
-        f"You are {owner}'s sharp executive assistant (Owner email: {owner_email or 'unknown'}).\n"
-        f"Analyze this {chan} from {sname}.\n"
+        f"You are {owner}'s executive assistant (Owner email: {owner_email or 'unknown'}).\n"
+        f"Read this {chan} from {sname} carefully. First decide what kind of message it is, then what (if anything) the owner must do.\n"
         f"{f'To: {to_header}' + chr(10) if to_header else ''}"
         f"{f'Cc: {cc_header}' + chr(10) if cc_header else ''}"
         f"Subject: {subj}\nBody: {text}\n"
-        f"Available calendar slots (next days, local time): {json.dumps(slots[:8])}\n\n"
-        "Rules:\n"
-        f"1. If addressed primarily to other recipients or {owner} is only CC'd without a direct ask, set action_required: false and priority: not_important.\n"
-        "2. priority must be one of: critical = a real emergency, outage, safety issue or deadline within hours that needs action now; "
-        "action_needed = a real person asks you to do, decide, approve or answer something specific; "
+        f"{('Available calendar slots (next days, local time): ' + json.dumps(slots[:8]) + chr(10)) if slots else ''}\n"
+        "STEP 1 - message_type (pick exactly one):\n"
+        "  info_only = it only informs or reports: news, a status, a confirmation, thanks, FYI, a receipt, a shared link or file, something that already happened. Nothing is asked of the owner.\n"
+        "  request = the sender asks the owner to DO something: send, approve, sign, call back, join, decide, pay, prepare, meet.\n"
+        "  question = the sender asks the owner something that needs an answer.\n"
+        "  problem = something is broken, late, wrong or at risk and the owner has to act.\n"
+        "  social = greeting, congratulations, blessing, small talk. No action.\n"
+        "Most messages are info_only or social. NEVER invent a request: if the owner is not explicitly asked, or clearly expected, to act, it is info_only. "
+        f"If it is addressed mainly to other people, or {owner} is only CC'd without a direct ask, it is info_only.\n"
+        "STEP 2 - fill the fields:\n"
+        "summary: 1-2 sentences in the language of the message saying what it actually says (who, what, when, amounts, names). No filler.\n"
+        'request: for request/question/problem write exactly what is asked of the owner, and any deadline, in one sentence. For info_only and social write "".\n'
+        "priority: critical = a real emergency, outage, safety issue or deadline within hours that needs action now; "
+        "action_needed = a real person asks the owner to do, decide, approve or answer something specific; "
         "attention = useful information from a real person or an important account notice (security, payment, appointment) that needs no reply; "
-        "not_important = marketing, promotions, newsletters, social or app notifications, routine receipts, bulk mail, CC/FYI. "
-        "Marketing and promotional mail is NEVER attention or higher, even when it says urgent or limited time.\n"
-        "3. Use intent_type meeting_request ONLY when the sender clearly asks to meet, book or schedule something. A past meeting, meeting notes, a link, an invitation to a webinar, or a question about an existing meeting is NOT a meeting_request. "
-        "If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if asking to meet without picking a time, offer 2-3 available slots in suggested_reply.\n"
-        "4. analysis MUST explain exact subject details, impact, and 2 concrete proposed solutions/options. "
-        "action_owner = who must act next: me = the owner must do or answer something; them = the sender (or someone else) promised or must still do something and the owner is just waiting; none = nobody needs to act.\n"
-        f"5. {lang_rule} Never write generic filler.\n"
-        f"6. {agent_tools.WRITING_GUIDE}\n\n"
-        'Return ONLY JSON: {"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
-        '"priority":"critical|action_needed|attention|not_important",'
-        '"chosen_slot_iso":"","action_owner":"me|them|none","needs_summary":"...","analysis":"...","action_required":true,"suggested_reply":"..."}'
+        "not_important = marketing, promotions, newsletters, social chat, app notifications, routine receipts, bulk mail, FYI. "
+        "Marketing and promotional mail is NEVER attention or higher, even when it says urgent or limited time. info_only is never action_needed.\n"
+        "intent_type: meeting_request ONLY when the sender clearly asks to meet, book or schedule something. A past meeting, meeting notes, a link, a webinar invitation or a question about an existing meeting is NOT a meeting_request. "
+        "Otherwise problem_reported, response_needed, info_delivered or general. "
+        + ("If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if they ask to meet without picking a time, offer 2-3 of the available slots in suggested_reply.\n" if slots else "Do not propose meeting times.\n")
+        + "action_owner = who must act next: me = the owner must do or answer something; them = the sender (or someone else) promised or must still do something and the owner is just waiting; none = nobody needs to act.\n"
+        "analysis: for info_only/social ONE short line: what it means for the owner and that nothing is needed. For request/question/problem: why it matters and the 1-2 sensible options. Never invent facts.\n"
+        f"suggested_reply: ONLY for request, question or problem. For info_only and social leave it empty: the owner does not need to reply. {lang_rule} Never write generic filler.\n"
+        f"{agent_tools.WRITING_GUIDE}\n\n"
+        'Return ONLY JSON: {"message_type":"info_only|request|question|problem|social","summary":"","request":"",'
+        '"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
+        '"priority":"critical|action_needed|attention|not_important","action_owner":"me|them|none",'
+        '"chosen_slot_iso":"","analysis":"","suggested_reply":""}'
     )
     # Another request may have stored the same message while the AI was busy.
     found = _find_dupe()
@@ -1074,15 +1087,36 @@ def _ingest_message_locked(
             priority = "attention"
     raw_action = parsed_ai.get("action_required", priority in ("critical", "action_needed"))
     action_req = raw_action is True or str(raw_action).strip().lower() in ("true", "1", "yes")
+    # What the message IS decides whether anything is needed: info only / social never needs an action or a reply.
+    mtype = str(parsed_ai.get("message_type") or "").strip().lower()
+    if mtype not in ("info_only", "request", "question", "problem", "social"):
+        mtype = ""
+    request_text = str(parsed_ai.get("request") or "").strip()
+    if mtype in ("request", "question") and not request_text:
+        mtype = "info_only"  # a request that cannot be named is almost always an invention
+    if mtype in ("info_only", "social"):
+        request_text = ""
+    if mtype:
+        action_req = mtype in ("request", "question", "problem") and not addressed_other
+        if not action_req and priority in ("critical", "action_needed"):
+            priority = "attention" if mtype == "info_only" and not addressed_other else "not_important"
+        if action_req and priority in ("not_important", "attention"):
+            priority = "action_needed"
+        if mtype == "social":
+            priority = "not_important"
     analysis = str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}")
     fallback_greeting = (
-        (f"السلام عليكم {clean_person}، بخصوص {subj or 'رسالتك'}: تم استلام رسالتك وسنؤكد الخطوة القادمة اليوم." if has_person_name else f"السلام عليكم ورحمة الله، بخصوص {subj or 'رسالتك'}: تم استلام رسالتك وسنؤكد الخطوة القادمة اليوم.")
+        (f"السلام عليكم {clean_person}، شكراً لرسالتك، سأعود إليك قريباً." if has_person_name else "السلام عليكم ورحمة الله، شكراً لرسالتك، سأعود إليك قريباً.")
         if is_msg_ar
-        else (f"Hi {clean_person}, regarding {subj or 'your message'}, let's confirm the next step today." if has_person_name else f"Hello, regarding {subj or 'your message'}, let's confirm the next step today.")
+        else (f"Hi {clean_person}, thanks for your message. I'll get back to you shortly." if has_person_name else "Hello, thanks for your message. I'll get back to you shortly.")
     )
     reply = str(parsed_ai.get("suggested_reply") or fallback_greeting)
+    if not action_req:
+        reply = ""  # nothing is asked of the owner: no reply to suggest
     intent = str(parsed_ai.get("intent_type") or "general")
-    needs_summary = str(parsed_ai.get("needs_summary") or text[:140])
+    if mtype in ("info_only", "social") and intent in ("meeting_request", "response_needed", "problem_reported"):
+        intent = "info_delivered"
+    needs_summary = str(parsed_ai.get("summary") or parsed_ai.get("needs_summary") or text[:140])
     chosen_slot = str(parsed_ai.get("chosen_slot_iso") or "").strip()
     # The AI sometimes sees an appointment where there is none: only trust it when the words ask for one.
     explicit = dialogue_intel.detect_intent(text, offered=bool(chosen_slot)) if kind == "human" else {"intent": "other"}
@@ -1093,6 +1127,8 @@ def _ingest_message_locked(
     owner_raw = str(parsed_ai.get("action_owner") or "").strip().lower()
     if owner_raw not in ("me", "them", "none"):
         owner_raw = "me" if action_req else ("them" if _PROMISE_RX.search(text.lower()) else "none")
+    if mtype and not action_req and owner_raw == "me":
+        owner_raw = "none"
     action_owner = owner_raw
 
     if kind in ("marketing", "commercial", "automated", "automated_important"):
@@ -1143,6 +1179,8 @@ def _ingest_message_locked(
         "needs_summary": needs_summary,
         "transcript": "",
         "action_owner": "me" if action_req else ("them" if action_owner == "them" else "none"),
+        "message_type": mtype if kind == "human" else "info_only",
+        "request_text": request_text,
     }
     if kind == "human":
         # The sender asks for a presentation / spreadsheet / report: offer ready prompts for Claude and Gemini.

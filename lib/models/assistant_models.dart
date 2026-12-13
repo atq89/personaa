@@ -134,6 +134,10 @@ class AssistantMessage {
   final String priority;
   /// Who must act next: 'me' (the owner), 'them' (someone else; the owner is waiting) or 'none'.
   final String actionOwner;
+  /// What the message is: info_only | request | question | problem | social ('' when the AI was offline).
+  final String messageType;
+  /// Exactly what is asked of the owner (empty when nothing is asked).
+  final String requestText;
   /// Ready-made Claude/Gemini prompts when the sender asks for a document (PC mode).
   final List<Map<String, String>> docPrompts;
 
@@ -154,6 +158,8 @@ class AssistantMessage {
     this.transcript = '',
     String? priority,
     String? actionOwner,
+    this.messageType = '',
+    this.requestText = '',
     this.docPrompts = const [],
   })  : actionOwner = actionOwner ?? (actionRequired ? 'me' : 'none'),
         priority = priority ??
@@ -189,6 +195,8 @@ class AssistantMessage {
       actionOwner: const ['me', 'them', 'none'].contains(_s(json['action_owner'], ''))
           ? _s(json['action_owner'], '')
           : (actionReq ? 'me' : 'none'),
+      messageType: _s(json['message_type'], ''),
+      requestText: _s(json['request_text'], ''),
       docPrompts: [
         if (json['doc_prompts'] is List)
           for (final e in json['doc_prompts'] as List)

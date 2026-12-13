@@ -653,6 +653,15 @@ class _InboxScreenState extends State<InboxScreen> {
                     maxLines: expanded ? null : 2,
                     overflow: expanded ? null : TextOverflow.ellipsis,
                   ),
+                  if (m.requestText.isNotEmpty) ...[
+                    const SizedBox(height: 4),
+                    Text(
+                      '${AppI18n.t('Asks', 'المطلوب')}: ${m.requestText}',
+                      maxLines: expanded ? null : 2,
+                      overflow: expanded ? null : TextOverflow.ellipsis,
+                      style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600, color: const Color(0xFFEF6C00)),
+                    ),
+                  ],
                   if (expanded) ...[
                     if (m.analysis.isNotEmpty) ...[
                       const SizedBox(height: 10),
@@ -706,6 +715,10 @@ class _InboxScreenState extends State<InboxScreen> {
                         Pill(AppI18n.t('Done', 'منجز'), color: cs.outline, icon: Icons.done_all)
                       else if (m.status == 'archived')
                         Pill(AppI18n.t('Archived', 'مؤرشف'), color: cs.outline, icon: Icons.archive_outlined),
+                      if (m.status == 'unread' && m.messageType == 'info_only') ...[
+                        const SizedBox(width: 6),
+                        Pill(AppI18n.t('Info only', 'معلومة فقط'), color: cs.outline, icon: Icons.info_outline),
+                      ],
                       const Spacer(),
                       if (busy)
                         const Padding(
