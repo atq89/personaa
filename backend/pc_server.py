@@ -2952,6 +2952,10 @@ def _start_cloudflared(port: int) -> subprocess.Popen[str] | None:
     return proc
 
 
+_QR_SHOWN = ""
+_QR_LOCK = threading.Lock()
+
+
 def _pairing_uri() -> str:
     q = urllib.parse.urlencode({"url": REMOTE_URL, "token": API_TOKEN})
     return f"personaa://pair?{q}"
@@ -2964,8 +2968,19 @@ def _show_pairing_qr() -> None:
     opens in the browser. The page holds the token, so it is kept only in
     backend/data (git-ignored) and is never served over the tunnel.
     """
-    if not SHOW_PAIR_QR or not REMOTE_URL:
+    global _QR_SHOWN
+    if not SHOW_PAIR_QR:
         return
+    if not REMOTE_URL:
+        if _BANNER_DONE or not ENABLE_TUNNEL or not _find_cloudflared():
+            print("QR pairing     : no remote tunnel yet, so no QR. "
+                  + ("cloudflared was not found (start_pc_server.bat installs it)." if ENABLE_TUNNEL and not _find_cloudflared()
+                     else "It will appear here by itself as soon as the tunnel is up."))
+        return
+    with _QR_LOCK:
+        if _QR_SHOWN == REMOTE_URL:
+            return
+        _QR_SHOWN = REMOTE_URL
     try:
         import qrcode  # type: ignore
         import qrcode.image.svg  # type: ignore
@@ -3035,8 +3050,8 @@ def main() -> None:
     print("or scan the QR code below (Settings -> Connections -> Scan QR from PC).")
     print("Keep this ONE window open. Press Ctrl+C to stop both server & tunnel.")
     print("=" * 68)
-    _show_pairing_qr()
     _BANNER_DONE = True
+    _show_pairing_qr()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

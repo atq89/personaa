@@ -53,7 +53,7 @@ def _have(mod: str) -> bool:
 
 
 def install_missing() -> None:
-    missing = [(m, p, why) for m, p, why in DOC_LIBS if not _have(m)]
+    missing = [(m, p, why) for m, p, why in DOC_LIBS + [("qrcode", "qrcode", "QR pairing")] if not _have(m)]
     if not missing:
         return
     names = [p for _, p, _ in missing]
