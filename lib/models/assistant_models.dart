@@ -44,6 +44,8 @@ class AssistantProfile {
   final bool appLockEnabled;
   final bool piiMaskingEnabled;
   final String assistantStyle;
+  /// Other names people call the owner (comma separated), so a message that greets him by another name is still his.
+  final String aliases;
   final String confidentialTerms;
   final bool emailConfigured;
   final String emailUsername;
@@ -70,6 +72,7 @@ class AssistantProfile {
     this.appLockEnabled = true,
     this.piiMaskingEnabled = true,
     this.assistantStyle = 'mate',
+    this.aliases = '',
     this.confidentialTerms = '',
     this.emailConfigured = false,
     this.emailUsername = '',
@@ -97,6 +100,7 @@ class AssistantProfile {
         appLockEnabled: _b(json['app_lock_enabled'], true),
         piiMaskingEnabled: _b(json['pii_masking_enabled'], true),
         assistantStyle: _s(json['assistant_style'], 'mate'),
+        aliases: _s(json['aliases'], ''),
         confidentialTerms: _s(json['confidential_terms'], ''),
         emailConfigured: _b(json['email_configured'], false),
         emailUsername: _s(json['email_username'], ''),
@@ -138,6 +142,8 @@ class AssistantMessage {
   final String messageType;
   /// Exactly what is asked of the owner (empty when nothing is asked).
   final String requestText;
+  /// Who the message is for: me | other | other:<name> | everyone | group | unclear ('' for automated mail).
+  final String addressedTo;
   /// Ready-made Claude/Gemini prompts when the sender asks for a document (PC mode).
   final List<Map<String, String>> docPrompts;
 
@@ -160,6 +166,7 @@ class AssistantMessage {
     String? actionOwner,
     this.messageType = '',
     this.requestText = '',
+    this.addressedTo = '',
     this.docPrompts = const [],
   })  : actionOwner = actionOwner ?? (actionRequired ? 'me' : 'none'),
         priority = priority ??
@@ -197,6 +204,7 @@ class AssistantMessage {
           : (actionReq ? 'me' : 'none'),
       messageType: _s(json['message_type'], ''),
       requestText: _s(json['request_text'], ''),
+      addressedTo: _s(json['addressed_to'], ''),
       docPrompts: [
         if (json['doc_prompts'] is List)
           for (final e in json['doc_prompts'] as List)

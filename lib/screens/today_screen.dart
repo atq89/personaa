@@ -274,7 +274,7 @@ class _TodayScreenState extends State<TodayScreen> {
                       title: Text(m.senderName, maxLines: 1, overflow: TextOverflow.ellipsis),
                       subtitle: Text(
                         m.needsSummary.isNotEmpty ? m.needsSummary : (m.subject.isNotEmpty ? m.subject : m.body),
-                        maxLines: 2,
+                        maxLines: 4,
                         overflow: TextOverflow.ellipsis,
                       ),
                       trailing: Pill(Ui.priorityLabel(m.priority), color: Ui.priorityColor(m.priority, cs)),

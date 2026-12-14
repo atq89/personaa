@@ -249,6 +249,7 @@ class ApiClient {
     required String subject,
     required String body,
     String externalId = '',
+    bool isGroup = false,
   }) async {
     if (isStandalone) {
       return local.ingestMessage(
@@ -271,6 +272,7 @@ class ApiClient {
             'subject': subject,
             'body': body,
             'external_id': externalId,
+            'is_group': isGroup,
           }),
         )
         // Local LLM analysis on the PC can take up to ~60s.
@@ -513,7 +515,7 @@ class ApiClient {
             if (contactsSummary.isNotEmpty) 'phone_contacts': contactsSummary,
           }),
         )
-        .timeout(const Duration(seconds: 90));
+        .timeout(const Duration(seconds: 120));
     if (res.statusCode != 200) {
       _fail('Agent request', res);
     }
@@ -528,6 +530,18 @@ class ApiClient {
       );
     }
     return (data['reply'] ?? '') as String;
+  }
+
+  /// A short-lived download link for a document the PC built (Word / PowerPoint / Excel).
+  Future<Uri> documentLink(String id) async {
+    final res = await http
+        .get(Uri.parse('$_base/documents/${Uri.encodeComponent(id)}/link'), headers: _headers)
+        .timeout(const Duration(seconds: 15));
+    if (res.statusCode != 200) {
+      _fail('Document link', res);
+    }
+    final data = jsonDecode(res.body) as Map<String, dynamic>;
+    return Uri.parse('$_base${data['path']}');
   }
 
   Future<List<LifeGoal>> fetchGoals() async {
@@ -815,6 +829,21 @@ class ApiClient {
         )
         .timeout(const Duration(minutes: 6));
     if (res.statusCode != 200) _fail('Upload call recording', res);
+  }
+
+  /// Sends a file (PDF, Word, PowerPoint, Excel or text) from the phone to the PC's documents folder.
+  /// Sending the same file name again replaces it on the PC (the old copy is kept there as a version).
+  Future<Map<String, dynamic>> uploadDocument(String fileName, Uint8List bytes) async {
+    _needPc();
+    final res = await http
+        .post(
+          Uri.parse('$_base/documents/upload').replace(queryParameters: {'name': fileName}),
+          headers: {..._headers, 'Content-Type': 'application/octet-stream'},
+          body: bytes,
+        )
+        .timeout(const Duration(minutes: 4));
+    if (res.statusCode != 200) _fail('Send file to PC', res);
+    return jsonDecode(res.body) as Map<String, dynamic>;
   }
 
   Future<List<Map<String, String>>> fetchKokoroVoices() async {

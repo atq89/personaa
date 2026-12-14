@@ -648,11 +648,23 @@ class _InboxScreenState extends State<InboxScreen> {
                     Text(m.subject, style: const TextStyle(fontWeight: FontWeight.w600)),
                   ],
                   const SizedBox(height: 6),
+                  if (expanded && m.needsSummary.isNotEmpty) ...[
+                    Text(m.needsSummary, style: const TextStyle(fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 6),
+                  ],
                   Text(
                     expanded ? m.body : preview,
-                    maxLines: expanded ? null : 2,
+                    maxLines: expanded ? null : 3,
                     overflow: expanded ? null : TextOverflow.ellipsis,
                   ),
+                  if (!_selectMode && (m.needsSummary.length > 110 || m.body.length > 160 || m.requestText.length > 90))
+                    Padding(
+                      padding: const EdgeInsets.only(top: 2),
+                      child: Text(
+                        expanded ? AppI18n.t('Show less', 'عرض أقل') : AppI18n.t('Show more', 'عرض المزيد'),
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: cs.primary),
+                      ),
+                    ),
                   if (m.requestText.isNotEmpty) ...[
                     const SizedBox(height: 4),
                     Text(
@@ -715,9 +727,29 @@ class _InboxScreenState extends State<InboxScreen> {
                         Pill(AppI18n.t('Done', 'منجز'), color: cs.outline, icon: Icons.done_all)
                       else if (m.status == 'archived')
                         Pill(AppI18n.t('Archived', 'مؤرشف'), color: cs.outline, icon: Icons.archive_outlined),
+                      if (m.status == 'unread' && m.messageType == 'voice_pending') ...[
+                        const SizedBox(width: 6),
+                        Pill(AppI18n.t('Voice: transcribing', 'صوت: جارٍ التحويل لنص'), color: const Color(0xFF1565C0), icon: Icons.graphic_eq),
+                      ],
                       if (m.status == 'unread' && m.messageType == 'info_only') ...[
                         const SizedBox(width: 6),
                         Pill(AppI18n.t('Info only', 'معلومة فقط'), color: cs.outline, icon: Icons.info_outline),
+                      ],
+                      if (m.status == 'unread' && m.addressedTo.startsWith('other')) ...[
+                        const SizedBox(width: 6),
+                        Pill(
+                          m.addressedTo.contains(':')
+                              ? '${AppI18n.t('For', 'إلى')} ${m.addressedTo.substring(m.addressedTo.indexOf(':') + 1)}'
+                              : AppI18n.t('For someone else', 'لشخص آخر'),
+                          color: cs.outline,
+                          icon: Icons.person_off_outlined,
+                        ),
+                      ] else if (m.status == 'unread' && m.addressedTo == 'group') ...[
+                        const SizedBox(width: 6),
+                        Pill(AppI18n.t('Group · not named', 'مجموعة · لم يُذكر اسمك'), color: cs.outline, icon: Icons.groups_outlined),
+                      ] else if (m.status == 'unread' && m.addressedTo == 'everyone') ...[
+                        const SizedBox(width: 6),
+                        Pill(AppI18n.t('For everyone', 'للجميع'), color: cs.outline, icon: Icons.groups_outlined),
                       ],
                       const Spacer(),
                       if (busy)

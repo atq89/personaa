@@ -162,6 +162,7 @@ class AssistantNotificationListener : NotificationListenerService() {
             put("sender_address", senderAddress)
             put("body", text)
             put("external_id", contentId)
+            put("is_group", isGroup)
         }
         arr.put(item)
         // Cap the queue if the app has not been opened for a long time.
@@ -176,6 +177,6 @@ class AssistantNotificationListener : NotificationListenerService() {
         // An answer to a missed-call message continues as a conversation (booking a time, a call back).
         Dialogue.onIncoming(applicationContext, sbn, channel, title, senderAddress, text, contentId)
         // A WhatsApp voice message: remember who it is from, so its audio file can be matched to the sender.
-        if (channel == "whatsapp") VoiceNotes.notePlaceholder(applicationContext, title, senderAddress, text, sbn.postTime)
+        if (channel == "whatsapp") VoiceNotes.onPlaceholder(applicationContext, sbn, title, senderAddress, text)
     }
 }

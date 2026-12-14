@@ -19,6 +19,7 @@ from datetime import datetime, timedelta
 from typing import Any, Callable
 
 import call_intel
+import lexicon
 
 _AR_DAYS = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
 _AR_MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر", "نوفمبر", "ديسمبر"]
@@ -62,6 +63,7 @@ _REQUEST_FRAME = _rx(
     r"|\b(?:i|we)\s*(?:would|'d|d)?\s*(?:like|love|want|need|wanna|hope|wish)\s+(?:to\s+)?(?:\w+\s+){0,3}?(?:" + _MEET_VERB + r"|an? appointment|a meeting|appointment)\b"
     r"|\b(?:need|want|request|requesting|looking for|seeking)\s+(?:an?\s+)?(?:appointment|meeting|slot)\b"
     r"|\b(?:book|schedule|arrange|set up|fix)\s+(?:me\s+)?(?:an?|the|our)?\s*(?:appointment|meeting|time|slot|visit)\b"
+    r"|\b(?:set|make|get|organi[sz]e|arrange|book|schedule|fix)\s+(?:me\s+|us\s+)?(?:up\s+)?(?:an?|the|our)?\s*(?:\w+\s+){0,2}?(?:appointment|meeting|slot|visit)\b"
     r"|\blet'?s\s+(?:\w+\s+)?" + _MEET_VERB + r"\b"
     r"|\b(?:are|r)\s+you\s+(?:free|available)\b|\bwhen\s+(?:are|can|could|will)\s+you\s+(?:be\s+)?(?:free|available)\b"
     r"|\bwhat\s+time\s+(?:are\s+you\s+free|can\s+(?:we|you|i)|works\s+for\s+you|suits\s+you)\b"
@@ -70,6 +72,7 @@ _REQUEST_FRAME = _rx(
     r"|(?:ممكن|هل يمكن|هل ممكن|تقدر|تسمح|يمكن)\s+(?:\S+\s+){0,3}?(?:نلتقي|نتقابل|اشوفك|اقابلك|موعد|احجز|نحجز|زيارتك|ازورك)"
     r"|متى\s+(?:تكون|تبقى|راح تكون|بتكون|انت)\s+(?:\S+\s+)?(?:فاضي|متاح|متواجد)|هل\s+(?:انت|حضرتك|حضرتكم)\s+(?:فاضي|متاح)"
     r"|(?:احجز|احجزلي|احجز لي|نحجز)\s+(?:\S+\s+)?(?:موعد|حجز)"
+    r"|(?:حدد|حددلي|رتب|رتبلي|سوي|سويلي|اعطني|اعطيني|خذ|ضبط|ضبطلي)\s+(?:\S+\s+){0,2}?(?:موعد|اجتماع|مقابله|لقاء)"
 )
 _APPT_NEG = _rx(
     r"(we|i) (had|have had) (a |the )?meeting|meeting (was|went|notes|minutes|link|recording|summary|room)|minutes of|"
@@ -92,11 +95,14 @@ _CALLBACK_NEG = _rx(
 _DECLINE = _rx(
     r"\b(no thanks|no thank you|never ?mind|not needed|no need|forget it|doesn'?t work|does not work|not suitable|"
     r"none of (them|these)|none (works|suits|fits)|nothing works|neither|can'?t make|cannot make|not available|another time|different time|other time|later)\b|"
-    r"ما يناسب|مو مناسب|غير مناسب|ما يصلح|ما اقدر|لا اقدر|وقت اخر|وقت ثاني|يوم ثاني|يوم اخر|خلاص ما احتاج|ما عاد احتاج|لا شكرا|مو ضروري|لا داعي"
+    r"ما يناسب|مو مناسب|غير مناسب|ما يصلح|ما اقدر|لا اقدر|وقت اخر|وقت ثاني|يوم ثاني|يوم اخر|خلاص ما احتاج|ما عاد احتاج|لا شكرا|مو ضروري|لا داعي|"
+    r"ما ينفع|ما يمشي|مو مناسبه|ما يناسبني|ما يناسبنا|مشغول|عندي ظرف|عندي شغل|وقت غير|موعد ثاني|موعد اخر|بعدين|لاحقا|مو فاضي|مااقدر|ما راح اقدر|مب مناسب|مش مناسب|مش هينفع|ما بينفع"
 )
 _YES = _rx(
     r"^(yes|yeah|yep|yup|ok|okay|sure|fine|perfect|great|works|sounds good|that works|confirm(ed)?|agreed|"
-    r"تمام|موافق|اوكي|اوك|ايوه|ايوا|نعم|حياك|ممتاز|مناسب|زين|طيب|ابشر|ماشي|حاضر)\b"
+    r"تمام|موافق|اوكي|اوك|ايوه|ايوا|نعم|حياك|ممتاز|مناسب|زين|طيب|ابشر|ماشي|حاضر|"
+    r"ايوه|اجل|اكيد|بالتاكيد|بالضبط|يصلح|ينفع|يمشي|مناسب لي|تمام عندي|عال|حلو|كويس|خلاص كذا|ان شاء الله|انشالله|ان شا الله|"
+    r"yep|aye|absolutely|definitely|deal|booked|go ahead|please do|that'?s fine|that is fine|works for me|good for me|i'?ll take|confirmed?)\b"
 )
 _ORD = [
     (1, _rx(r"^(?:option |number |no\.? |رقم |الخيار |خيار )?1\b|\b(first|1st)\b|الاول|الاولي|الاولى|واحد")),
@@ -110,15 +116,15 @@ def detect_intent(text: str, offered: bool = False) -> dict[str, Any]:
     t = _norm(text)
     if not t:
         return {"intent": "other", "strong": False, "why": "empty"}
-    callback = bool(_CALLBACK.search(t)) and not _CALLBACK_NEG.search(t)
+    callback = bool(_CALLBACK.search(t) or lexicon.CALLBACK_FRAME.search(t)) and not (_CALLBACK_NEG.search(t) or lexicon.CALLBACK_NEG.search(t))
     appt_word = bool(_APPT_WORDS.search(t))
     appt_neg = bool(_APPT_NEG.search(t))
-    framed = bool(_REQUEST_FRAME.search(t))
+    framed = bool(_REQUEST_FRAME.search(t) or lexicon.APPOINTMENT_FRAME.search(t))
     wants_when = any(call_intel.parse_when(text, datetime.now()))
     if offered:
         if _DECLINE.search(t) and not _ORD[0][1].search(t):
             return {"intent": "decline", "strong": True, "why": "declined offer"}
-        if re.fullmatch(r"[1-3]", t) or any(rx.search(t) for _, rx in _ORD) or _YES.match(t) or wants_when:
+        if re.fullmatch(r"[1-3]", t) or any(rx.search(t) for _, rx in _ORD) or _YES.match(t) or wants_when or lexicon.daypart(t):
             return {"intent": "select", "strong": True, "why": "answers the offer"}
         if callback:
             return {"intent": "callback", "strong": True, "why": "asks for a call"}
@@ -127,7 +133,8 @@ def detect_intent(text: str, offered: bool = False) -> dict[str, Any]:
     if callback and not (appt_word and framed and re.search(r"appointment|meeting|موعد|اجتماع", t)):
         return {"intent": "callback", "strong": True, "why": "asks for a call"}
     if framed and not appt_neg:
-        return {"intent": "appointment", "strong": True, "why": "asks to meet"}
+        # "call me as soon as possible AND set an appointment": both are wanted
+        return {"intent": "appointment", "strong": True, "why": "asks to meet", "callback": callback}
     if appt_word and "?" in t and not appt_neg and re.search(r"\b(can|could|when|tomorrow|today|available|free)\b|متى|ممكن|بكره|اليوم", t):
         # A meeting in a question with a day or availability: not clear enough to answer for the owner.
         return {"intent": "appointment", "strong": False, "why": "possible request"}
@@ -186,19 +193,25 @@ def _hello(name: str, ar: bool) -> str:
     return "أهلاً،" if ar else "Hi,"
 
 
-def offer_text(name: str, slots: list[str], ar: bool, again: bool = False) -> str:
+def offer_text(name: str, slots: list[str], ar: bool, again: bool = False, callback: bool = False) -> str:
     lines = "\n".join(f"{i}) {fmt_slot(s, ar)}" for i, s in enumerate(slots, 1))
     if ar:
         head = "لا مشكلة، هذه أوقات أخرى متاحة:" if again else "يسعدني ترتيب موعد. الأوقات المتاحة:"
+        if callback and not again:
+            head = "سأتصل بك بأقرب وقت. وبخصوص الموعد، الأوقات المتاحة:"
         return f"{_hello(name, True)} {head}\n{lines}\nرد برقم الخيار أو اقترح وقتاً آخر. (رد آلي)"
     head = "No problem, here are some other times I can do:" if again else "Happy to arrange a time. I'm free:"
+    if callback and not again:
+        head = "I'll call you back as soon as I can. For the appointment, I'm free:"
     return f"{_hello(name, False)} {head}\n{lines}\nReply with the number or suggest another time. (Automatic reply)"
 
 
-def booked_text(name: str, slot: str, ar: bool) -> str:
+def booked_text(name: str, slot: str, ar: bool, callback: bool = False) -> str:
     if ar:
-        return f"{_hello(name, True)} تم تأكيد موعدك: {fmt_slot(slot, True)}. أراك حينها. (رد آلي)"
-    return f"{_hello(name, False)} Confirmed: {fmt_slot(slot, False)}. See you then. (Automatic reply)"
+        extra = " وسأتصل بك بأقرب وقت." if callback else ""
+        return f"{_hello(name, True)} تم تأكيد موعدك: {fmt_slot(slot, True)}.{extra} أراك حينها. (رد آلي)"
+    extra = " I'll also call you as soon as I can." if callback else ""
+    return f"{_hello(name, False)} Confirmed: {fmt_slot(slot, False)}.{extra} See you then. (Automatic reply)"
 
 
 def clarify_text(name: str, slots: list[str], ar: bool) -> str:
@@ -304,6 +317,11 @@ def plan(
                 own = f"{date}T{tm}"
                 if is_free(own) and OFFICE_START <= int(tm[:2]) < OFFICE_END:
                     chosen = own  # the person proposed their own free time
+        part = lexicon.daypart(text)
+        if not chosen and part:
+            hits = [x for x in offered if part[0] <= int(x[11:13]) <= part[1] and (not date or x[:10] == date)]
+            if len(hits) == 1:
+                chosen = hits[0]
         if not chosen and _YES.match(t) and len(offered) == 1:
             chosen = offered[0]
         if chosen:
@@ -313,19 +331,23 @@ def plan(
         return out
 
     if intent == "appointment" and info["strong"]:
+        cb = bool(info.get("callback"))
+        out["callback"] = cb
         date, tm = call_intel.parse_when(text, now)
         if date and tm:
             own = f"{date}T{tm}"
             if is_free(own) and OFFICE_START <= int(tm[:2]) < OFFICE_END and datetime.fromisoformat(own) > now + timedelta(minutes=30):
-                out.update(action="book", slot=own, reply=booked_text(name, own, ar))
+                out.update(action="book", slot=own, reply=booked_text(name, own, ar, cb))
                 return out
         slots = pick_offer_slots(free_slots, now)
+        part = lexicon.daypart(text) if date else None  # "tomorrow afternoon": offer afternoon slots, do not guess an hour
         if date:  # they named a day: prefer slots on that day
-            same = [s for s in free_slots if s.startswith(date) and OFFICE_START <= int(s[11:13]) < OFFICE_END]
+            same = [s for s in free_slots if s.startswith(date) and OFFICE_START <= int(s[11:13]) < OFFICE_END
+                    and (not part or part[0] <= int(s[11:13]) <= part[1])]
             if same:
                 slots = pick_offer_slots(same, now - timedelta(days=1), n=3) or slots
         if slots:
-            out.update(action="offer", slots=slots, reply=offer_text(name, slots, ar))
+            out.update(action="offer", slots=slots, reply=offer_text(name, slots, ar, callback=cb))
         else:
             out.update(action="handover", reply=handover_text(name, ar))
         return out

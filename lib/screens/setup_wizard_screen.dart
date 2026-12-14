@@ -307,15 +307,27 @@ class _SetupWizardScreenState extends State<SetupWizardScreen> {
                 const SizedBox(height: 8),
                 TextField(
                   controller: _nameCtrl,
-                  decoration: InputDecoration(labelText: AppI18n.t('Your Name', 'الاسم')),
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Your Name', 'الاسم'),
+                    helperText: AppI18n.t('Used in greetings, replies and call answering.', 'يُستخدم في التحية والردود والرد على المكالمات.'),
+                    helperMaxLines: 2,
+                  ),
                 ),
                 TextField(
                   controller: _emailCtrl,
-                  decoration: InputDecoration(labelText: AppI18n.t('Your Email Address', 'البريد الإلكتروني')),
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Your Email Address', 'البريد الإلكتروني'),
+                    helperText: AppI18n.t('Optional. Helps tell mail meant for you from mail you were only copied on.', 'اختياري. يميّز الرسائل الموجهة لك عن التي وصلتك نسخة فقط.'),
+                    helperMaxLines: 2,
+                  ),
                 ),
                 TextField(
                   controller: _phoneCtrl,
-                  decoration: InputDecoration(labelText: AppI18n.t('Your Phone Number', 'رقم الجوال')),
+                  decoration: InputDecoration(
+                    labelText: AppI18n.t('Your Phone Number', 'رقم الجوال'),
+                    helperText: AppI18n.t('Optional. Only lets the assistant give your number when you ask for it.', 'اختياري. فقط ليعطي المساعد رقمك عندما تطلبه.'),
+                    helperMaxLines: 2,
+                  ),
                 ),
                 Row(
                   children: [

@@ -5,7 +5,7 @@ import '../services/agent_prompts.dart';
 import '../services/app_i18n.dart';
 import 'ui_kit.dart';
 
-/// "Copy prompt for Claude / Gemini" buttons (plus a shortcut that opens the app).
+/// "Copy prompt for Claude / Gemini / ChatGPT" buttons (plus a shortcut that opens the app).
 class PromptButtons extends StatelessWidget {
   final List<AgentPrompt> prompts;
   const PromptButtons(this.prompts, {super.key});
@@ -13,6 +13,7 @@ class PromptButtons extends StatelessWidget {
   static const _urls = {
     'claude': 'https://claude.ai/new',
     'gemini': 'https://gemini.google.com/app',
+    'chatgpt': 'https://chatgpt.com',
   };
 
   @override

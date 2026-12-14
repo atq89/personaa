@@ -43,6 +43,10 @@ import agent_tools  # noqa: E402
 import agent_brief  # noqa: E402
 import call_archive  # noqa: E402
 import dialogue_intel  # noqa: E402
+import lexicon  # noqa: E402
+import addressee  # noqa: E402
+import docs_service  # noqa: E402
+import ocr as ocr_engine  # noqa: E402
 import stt as call_stt  # noqa: E402
 
 HOST = os.environ.get("PA_HOST", "127.0.0.1")
@@ -654,6 +658,8 @@ def _dialogue_message_locked(st: dict[str, Any], body: dict[str, Any]) -> dict[s
     out: dict[str, Any] = {"reply": "", "action": "none", "appointment_id": None, "mode": mode}
     if not text or mode == "off":
         return out
+    if len(text) < 60 and _VOICE_PLACEHOLDER_RX.search(text):
+        return out  # a voice message that has not been turned into text yet: wait for its words
     now = datetime.now()
     key = _dialogue_key(number, sname)
     dlg = st.setdefault("dialogues", {}).setdefault(
@@ -746,6 +752,14 @@ def _dialogue_message_locked(st: dict[str, Any], body: dict[str, Any]) -> dict[s
         row.update(intent_type="meeting_request", action_required=1, action_owner="me", priority="action_needed",
                    needs_summary=f"{sname} wants an appointment: no suitable time found",
                    analysis=f"{sname} asked for an appointment but none of the offered times worked. Reply to arrange one.")
+    if res.get("callback") and action in ("offer", "book", "handover"):
+        # "Call me as soon as possible and set an appointment": the owner still has to call, whatever happens to the appointment.
+        row.update(intent_type="callback_request", action_required=1, action_owner="me", priority="action_needed",
+                   needs_summary=f"Call {sname} back as soon as possible" + (f"; appointment {'booked: ' + wants_slot if action == 'book' and appt else 'times offered'}" if action != "handover" else "; no suitable time found"),
+                   analysis=f"{sname} asked you to call back as soon as possible and to set an appointment. "
+                            + (f"Booked {wants_slot}. " if action == "book" and appt else (f"Offered times: {', '.join(dialogue_intel.fmt_slot(x, False) for x in (res.get('slots') or []))}. " if action == "offer" else ""))
+                            + "Acknowledged automatically.")
+        dlg.pop("wait_row", None)
     row["suggested_reply"] = reply if not auto else ""
     row["dialogue_state"] = dlg["state"]
     if row.get("action_owner") == "them":
@@ -784,6 +798,13 @@ def _is_addressed_to_other(to_header: str, cc_header: str, body: str, owner_name
         if greeted not in ("all", "team", "everyone", "الجميع", first):
             return True
     return False
+
+
+def _owner_aliases(prof: dict[str, Any]) -> list[str]:
+    """Other names the owner is called (Settings profile "aliases", comma separated) besides the full name."""
+    raw = prof.get("aliases", "")
+    items = raw if isinstance(raw, list) else re.split(r"[,;\n،]", str(raw))
+    return [str(x).strip() for x in items if str(x).strip()]
 
 
 def _sender_key(name: str, addr: str) -> str:
@@ -943,11 +964,13 @@ def _classify_message(
         kind = "automated_important" if _has_any(low, _AUTO_IMPORTANT) else "automated"
         return {"kind": kind, "urgent": False, "incident": False, "ask": False}
 
+    kinds = lexicon.request_kinds(text, subj)
     return {
         "kind": "human",
-        "urgent": _has_any(low, _URGENT_WORDS),
-        "incident": _has_any(low, _INCIDENT_WORDS),
-        "ask": "?" in low or "؟" in low or _has_any(low, _ASK_WORDS),
+        "urgent": _has_any(low, _URGENT_WORDS) or lexicon.is_urgent(f"{subj} {text}"),
+        "incident": _has_any(low, _INCIDENT_WORDS) or lexicon.is_incident(f"{subj} {text}"),
+        "ask": "?" in low or "؟" in low or _has_any(low, _ASK_WORDS) or bool(kinds),
+        "kinds": kinds,
     }
 
 
@@ -972,6 +995,7 @@ def _ingest_message_locked(
     use_ai: bool = True,
     bulk: bool = False,
     labels: Any = (),
+    is_group: bool = False,
 ) -> dict[str, Any]:
     skey = _sender_key(sname, saddr)
     if skey and skey in _ignored_keys(st):
@@ -1012,9 +1036,18 @@ def _ingest_message_locked(
     prof = st["profile"]
     owner = str(prof.get("name", "User"))
     owner_email = str(prof.get("email", ""))
-    addressed_other = _is_addressed_to_other(to_header, cc_header, text, owner, owner_email)
+    addr = addressee.who_is_it_for(
+        text, owner, owner_email, aliases=_owner_aliases(prof), phone=str(prof.get("phone", "")),
+        to_header=to_header, cc_header=cc_header, is_group=is_group,
+    )
+    addressed_other = addr["for"] == "other"
+    group_unaddressed = addr["for"] == "group"
+    addressed_to = {"other": f"other:{addr['name']}" if addr["name"] else "other", "group": "group"}.get(addr["for"], addr["for"])
     # Free times are only shown to the AI when the sender really asks to meet; otherwise it starts offering appointments to everyone.
     wants_meeting = kind == "human" and dialogue_intel.detect_intent(text, offered=False)["intent"] == "appointment"
+    voice_pending = chan.lower() in ("whatsapp", "telegram", "sms") and len(text) < 60 and bool(_VOICE_PLACEHOLDER_RX.search(text))
+    if voice_pending:
+        use_ai = False  # only the notification "🎤 Voice message (0:09)": its words arrive once the audio is transcribed
     slots = _find_free_slots(st, days=3) if (use_ai and wants_meeting) else []
     is_msg_ar = bool(re.search(r"[\u0600-\u06FF]", f"{subj} {text}"))
     clean_person = re.sub(r"<[^>]+>", "", sname).lstrip("~").strip()
@@ -1041,7 +1074,9 @@ def _ingest_message_locked(
         f"{f'To: {to_header}' + chr(10) if to_header else ''}"
         f"{f'Cc: {cc_header}' + chr(10) if cc_header else ''}"
         f"Subject: {subj}\nBody: {text}\n"
+        f"{('Addressing, read from the text itself: ' + ({'me': 'it is for the owner', 'other': 'it is for someone else' + (' (' + addr['name'] + ')' if addr['name'] else ''), 'everyone': 'it is for everyone, the owner included', 'group': 'it is a group-chat message that names nobody, so it is not clearly for the owner'}[addr['for']]) + '. The owner may also be called: ' + ', '.join(sorted(addressee.owner_variants(owner, _owner_aliases(prof)))[:8]) + '.' + chr(10)) if addr['for'] in ('me', 'other', 'everyone', 'group') else ''}"
         f"{('Available calendar slots (next days, local time): ' + json.dumps(slots[:8]) + chr(10)) if slots else ''}\n"
+        f"{('Word cues found in the text (a hint, not proof): ' + ', '.join(rules.get('kinds') or []) + chr(10)) if kind == 'human' and rules.get('kinds') else ''}"
         "STEP 1 - message_type (pick exactly one):\n"
         "  info_only = it only informs or reports: news, a status, a confirmation, thanks, FYI, a receipt, a shared link or file, something that already happened. Nothing is asked of the owner.\n"
         "  request = the sender asks the owner to DO something: send, approve, sign, call back, join, decide, pay, prepare, meet.\n"
@@ -1104,6 +1139,18 @@ def _ingest_message_locked(
             priority = "action_needed"
         if mtype == "social":
             priority = "not_important"
+    # Word banks back up the model: no usable AI answer, or an AI that read a clear, framed request as plain information.
+    kinds = list(rules.get("kinds") or []) if kind == "human" else []
+    firm = [k for k in kinds if k in ("appointment", "callback", "change", "payment", "send_file", "approval", "join", "delivery", "location")]
+    if kinds and (not mtype or (mtype == "info_only" and firm and len(text) < 400 and not request_text)):
+        ar_lbl = is_msg_ar
+        labels_txt = " / ".join(lexicon.kind_label(k, ar_lbl) for k in (firm or kinds)[:3])
+        mtype = "question" if kinds == ["info"] else "request"
+        flat_text = re.sub(r"\s+", " ", text).strip()[:110]
+        request_text = request_text or f"{labels_txt}: {flat_text}"
+        action_req = not addressed_other
+        if action_req and priority in ("not_important", "attention"):
+            priority = "action_needed"
     analysis = str(parsed_ai.get("analysis") or f"From {sname} on {subj or text[:60]}")
     fallback_greeting = (
         (f"السلام عليكم {clean_person}، شكراً لرسالتك، سأعود إليك قريباً." if has_person_name else "السلام عليكم ورحمة الله، شكراً لرسالتك، سأعود إليك قريباً.")
@@ -1126,7 +1173,7 @@ def _ingest_message_locked(
         chosen_slot = ""
     owner_raw = str(parsed_ai.get("action_owner") or "").strip().lower()
     if owner_raw not in ("me", "them", "none"):
-        owner_raw = "me" if action_req else ("them" if _PROMISE_RX.search(text.lower()) else "none")
+        owner_raw = "me" if action_req else ("them" if (_PROMISE_RX.search(text.lower()) or lexicon.promises(text)) else "none")
     if mtype and not action_req and owner_raw == "me":
         owner_raw = "none"
     action_owner = owner_raw
@@ -1155,7 +1202,14 @@ def _ingest_message_locked(
         action_req = False
         action_owner = "none"
         priority = "not_important"
-        analysis = f"Not addressed directly to {owner} (CC or for another recipient) — FYI only. {analysis}"
+        who = f" ({addr['name']})" if addr["name"] else ""
+        analysis = f"Not addressed to {owner}: it is for someone else{who} ({addr['why']}) — FYI only. {analysis}"
+    elif group_unaddressed and (action_req or mtype in ("request", "question", "problem")) and priority != "critical":
+        action_req = False
+        action_owner = "none"
+        if _PRIORITY_RANK.get(priority, 1) > _PRIORITY_RANK["attention"]:
+            priority = "attention"
+        analysis = f"Group chat message that does not name {owner}: not clearly for you. {analysis}"
     elif chosen_slot:
         appt = _book_appointment(st, subj or f"Meeting with {sname}", sname, chosen_slot, source="ai_call")
         if appt:
@@ -1181,7 +1235,14 @@ def _ingest_message_locked(
         "action_owner": "me" if action_req else ("them" if action_owner == "them" else "none"),
         "message_type": mtype if kind == "human" else "info_only",
         "request_text": request_text,
+        "addressed_to": addressed_to if kind == "human" else "",
     }
+    if voice_pending and kind == "human":
+        row.update(
+            message_type="voice_pending", priority="attention", action_required=0, action_owner="none", suggested_reply="",
+            needs_summary=("🎤 رسالة صوتية — جارٍ تحويلها إلى نص" if is_msg_ar else "🎤 Voice message — being turned into text"),
+            analysis="The audio has to reach your PC to be read. If this stays here, open Settings > Call transcripts on the phone and check WhatsApp voice messages.",
+        )
     if kind == "human":
         # The sender asks for a presentation / spreadsheet / report: offer ready prompts for Claude and Gemini.
         doc_kind = agent_tools.detect_doc_request(f"{subj}\n{text}")
@@ -1831,10 +1892,12 @@ class PersonaaHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _send_bytes(self, code: int, ctype: str, data: bytes) -> None:
+    def _send_bytes(self, code: int, ctype: str, data: bytes, headers: dict[str, str] | None = None) -> None:
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
+        for hk, hv in (headers or {}).items():
+            self.send_header(hk, hv)
         self.end_headers()
         self.wfile.write(data)
 
@@ -1901,9 +1964,28 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 "ollama_connected": ollama_ok,
                 "ollama_model": _pick_ollama_model(),
                 "installed_models": installed,
+                "documents_ready": all(importlib.util.find_spec(m) is not None for m in ("docx", "pptx", "openpyxl", "pypdf")),
+                "ocr_ready": ocr_engine.find_tesseract() is not None and importlib.util.find_spec("pypdfium2") is not None,
                 "kokoro_available": importlib.util.find_spec("kokoro") is not None,
                 "piper_arabic_available": (importlib.util.find_spec("piper") is not None or importlib.util.find_spec("piper_tts") is not None),
             })
+            return
+
+        m_dl = re.fullmatch(r"/documents/([^/]+)/download", path)
+        if m_dl:
+            # opened by the phone's browser/downloader: authorised by a short-lived signed link, not the header token
+            if not docs_service.verify(API_TOKEN, m_dl.group(1), parsed.query):
+                self._send_json(403, {"error": "This download link expired. Open the file again from the app."})
+                return
+            lib = docs_service.library(DATA_DIR)
+            ent = lib.get(urllib.parse.unquote(m_dl.group(1)))
+            if not ent:
+                self._send_json(404, {"error": "File not found"})
+                return
+            self._send_bytes(
+                200, docs_service.docgen.mime_for(ent["kind"]), (lib.files / ent["file"]).read_bytes(),
+                {"Content-Disposition": docs_service.content_disposition(ent["file"])},
+            )
             return
 
         if not self._check_auth():
@@ -1911,6 +1993,24 @@ class PersonaaHandler(BaseHTTPRequestHandler):
 
         if path.startswith("/call-archive"):
             self._call_archive_get(path, parsed)
+            return
+
+        if path == "/documents" or path.startswith("/documents/"):
+            try:
+                lib = docs_service.library(DATA_DIR)
+                m_link = re.fullmatch(r"/documents/([^/]+)/link", path)
+                if path == "/documents":
+                    self._send_json(200, docs_service.listing(lib))
+                elif m_link:
+                    ent = lib.get(urllib.parse.unquote(m_link.group(1)))
+                    if not ent:
+                        self._send_json(404, {"error": "File not found"})
+                    else:
+                        self._send_json(200, {"path": docs_service.link_path(API_TOKEN, ent["id"]), "file": ent["file"], "kind": ent["kind"]})
+                else:
+                    self._send_json(404, {"error": "Not found"})
+            except Exception as exc:  # a missing python-docx etc. must be a clear message, not a dropped connection
+                self._send_json(500, {"error": str(exc)})
             return
 
         with STATE_LOCK:
@@ -2178,11 +2278,69 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             self._call_archive_upload(parsed)
             return
 
+        if path == "/documents/upload":
+            name_ = (urllib.parse.parse_qs(parsed.query).get("name") or [""])[0]
+            length_ = int(self.headers.get("Content-Length", "0") or 0)
+            if length_ <= 0 or length_ > docs_service.MAX_UPLOAD:
+                self._send_json(400 if length_ <= 0 else 413, {"error": "The file is empty or larger than 60 MB."})
+                return
+            data_ = self.rfile.read(length_)
+            try:
+                self._send_json(200, docs_service.save_upload(docs_service.library(DATA_DIR), name_, data_))
+            except docs_service.docgen.DocError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+
         raw_payload = self._read_any_json()
         body = raw_payload if isinstance(raw_payload, dict) else {}
 
         if path.startswith("/call-archive"):
             self._call_archive_post(path, body)
+            return
+
+        if path == "/documents/summarize":
+            try:
+                lib = docs_service.library(DATA_DIR)
+                ent = lib.get(str(body.get("id") or body.get("name") or ""))
+                if not ent:
+                    self._send_json(404, {"error": "File not found"})
+                    return
+                q_ = str(body.get("question", "")).strip()
+                ar_ = bool(body.get("arabic", False))
+                llm2 = lambda p_, t_=80: ollama_chat(p_, t_) or ""  # noqa: E731
+                ex = docs_service.docreader.extract(lib.files / ent["file"])
+                text_ = (docs_service.docreader.answer(llm2, ex, ent["file"], q_, ar_) if q_
+                         else docs_service.docreader.summarize(llm2, ex, ent["file"], ar_))
+                docs_service.remember(ent)
+                self._send_json(200, {"file": ent["file"], "summary": text_, "pages": ex.get("pages", 0)})
+            except docs_service.docreader.Pending as pend:
+                self._send_json(202, {"pending": True, "done": pend.done, "total": pend.total, "message": "Still reading the scan with OCR; ask again shortly."})
+            except docs_service.docreader.ReadError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+
+        if path in ("/documents/create", "/documents/update"):
+            try:
+                lib = docs_service.library(DATA_DIR)
+                llm = lambda p_: ollama_chat(p_, 100) or ""  # noqa: E731  (no state is touched, so no lock is needed)
+                if path == "/documents/create":
+                    kind = str(body.get("kind", "")).lower().strip(".")
+                    brief = str(body.get("brief", "")).strip()
+                    if not brief:
+                        self._send_json(400, {"error": "brief is required"})
+                        return
+                    ent = docs_service.docgen.create(lib, llm, kind, brief, str(body.get("template", "")), str(body.get("name", "")))
+                else:
+                    ent = docs_service.docgen.update(lib, llm, str(body.get("id") or body.get("name") or ""), str(body.get("instruction", "")))
+                self._send_json(200, ent)
+            except docs_service.docgen.DocError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
             return
 
         if path == "/tts/kokoro":
@@ -2269,6 +2427,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     ext_id=str(body.get("external_id", "")),
                     to_header=str(body.get("to_header", "")),
                     cc_header=str(body.get("cc_header", "")),
+                    is_group=bool(body.get("is_group", False)),
                 )
                 _save_state(st)
                 self._send_json(200, row)
@@ -2346,7 +2505,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     prof["lat"] = float(body["lat"])
                     prof["lon"] = float(body["lon"])
                 if isinstance(body.get("profile_hint"), dict):
-                    for k in ("name", "email", "phone", "city", "country", "sleep_start", "sleep_end", "assistant_style"):
+                    for k in ("name", "email", "phone", "city", "country", "sleep_start", "sleep_end", "assistant_style", "aliases"):
                         v = body["profile_hint"].get(k)
                         if v:
                             prof[k] = v
@@ -2358,10 +2517,10 @@ class PersonaaHandler(BaseHTTPRequestHandler):
 
                 action_taken = ""
                 created_reminder: dict[str, Any] | None = None
-                if ("remind" in q_lower or "exercise" in q_lower or "تذكير" in q_lower or "ذكرني" in q_lower) and any(
+                if (("remind" in q_lower or "exercise" in q_lower or "تذكير" in q_lower or "ذكرني" in q_lower) and any(
                     w in q_lower for w in ("set", "add", "create", "remind me", "أضف", "ذكرني")
-                ):
-                    hhmm = _parse_time_of_day(query) or "18:00"
+                )) or lexicon.is_reminder_command(query):
+                    hhmm = _parse_time_of_day(query) or lexicon.reminder_clock(query, datetime.now()) or "18:00"
                     created_reminder = {"id": _alloc_id(st), "title": query, "time_hhmm": hhmm}
                     st.setdefault("reminders", []).append(created_reminder)
                     action_taken += f"Added reminder at {hhmm}.\n"
@@ -2389,6 +2548,27 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 )
                 prof = st["profile"]
                 it = tool_run.intents
+
+                # Word / PowerPoint / Excel: build or edit a real file on this PC (the same file is updated when one matches)
+                doc_res = None
+                if it.get("doc") in ("docx", "pptx", "xlsx") or docs_service.docgen.wants_update(query) or docs_service.wants_listing(query) or docs_service.relevant(query):
+                    doc_res = docs_service.handle_chat(
+                        docs_service.library(DATA_DIR), query, str(it.get("doc") or ""), owner,
+                        lambda p_, t_=80: ollama_chat_unlocked(st, p_, timeout=t_) or "", ar_q,
+                    )
+                if doc_res is not None:
+                    reply = doc_res["reply"]
+                    if doc_res.get("entry"):
+                        prompts_ = tool_run.prompts or agent_tools.build_doc_prompts(
+                            doc_res["entry"]["kind"], agent_tools.mask_outbound(query, conf_terms, known_names)[0], ar_q)
+                        if doc_res.get("existing"):
+                            prompts_ = agent_tools.add_existing_file(prompts_, doc_res["existing"], ar_q)
+                        reply += agent_tools.format_prompts(prompts_)
+                    resp_payload = {"reply": f"{action_taken}{reply}".strip()}
+                    if created_reminder:
+                        resp_payload["reminder"] = created_reminder
+                    self._send_json(200, resp_payload)
+                    return
 
                 # Short date/time questions are answered instantly and exactly, without the LLM.
                 if agent_tools.is_pure_datetime(tool_run, query):
@@ -2842,6 +3022,11 @@ def main() -> None:
     print(f"Local URL      : http://{HOST}:{PORT}")
     print(f"Remote HTTPS   : {REMOTE_URL or '(cloudflared not found or timed out)'}")
     print(f"Ollama URL     : {OLLAMA_URL} (model: {_pick_ollama_model()})")
+    try:
+        import preflight
+        preflight.quick_report()
+    except Exception as exc:  # the check must never stop the server
+        print(f"Startup check skipped: {type(exc).__name__}")
     _eng = call_stt.status()
     print(f"Call transcripts: speech engine {'ready' if _eng['installed'] else 'NOT installed (run start_pc_server.bat again)'}"
           f" | model {_eng['model']} on {_eng['device']} | noise filter {'on' if _eng['denoise'] else 'off (install ffmpeg to enable)'}")

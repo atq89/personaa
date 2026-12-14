@@ -104,6 +104,20 @@ if "%CF_OK%"=="" (
     winget install -e --id Cloudflare.cloudflared --accept-package-agreements --accept-source-agreements
 )
 
+REM 6. OCR engine (Tesseract) for scanned PDFs and photos, Arabic + English
+set "TESS_OK="
+where tesseract >nul 2>&1 && set "TESS_OK=1"
+if exist "C:\Program Files\Tesseract-OCR\tesseract.exe" set "TESS_OK=1"
+if exist "C:\Program Files (x86)\Tesseract-OCR\tesseract.exe" set "TESS_OK=1"
+if exist "%LocalAppData%\Programs\Tesseract-OCR\tesseract.exe" set "TESS_OK=1"
+if "%TESS_OK%"=="" (
+    echo Installing Tesseract OCR for scanned PDFs and photos ^(first time only; Windows may ask for permission^)...
+    winget install -e --id UB-Mannheim.TesseractOCR --silent --accept-package-agreements --accept-source-agreements
+)
+
+REM 7. Check and fix everything the document features need (libraries, OCR language data, self-tests)
+"%VENV_PY%" preflight.py
+
 echo Starting Personaa PC Server + Remote Tunnel in ONE window...
 "%VENV_PY%" pc_server.py
 pause

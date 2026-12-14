@@ -21,6 +21,8 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from typing import Any
 
+import lexicon
+
 UA = "Personaa/1.0 (private personal assistant)"
 
 # Base URLs are module variables so tests can point them at a local fake server.
@@ -375,6 +377,11 @@ CAT_WORDS: dict[str, tuple[str, ...]] = {
 }
 
 
+for _cat, _extra in lexicon.CAT_EXTRA.items():
+    if _cat in CAT_WORDS:
+        CAT_WORDS[_cat] = tuple(dict.fromkeys(CAT_WORDS[_cat] + _extra))
+
+
 def places_nearby(lat: float, lon: float, cat: str, radius: int = 2500, limit: int = 6, lang_ar: bool = False) -> dict[str, Any]:
     """Nearby places: Google Places when a key is set, otherwise OpenStreetMap."""
     la, lo = round(lat, 3), round(lon, 3)
@@ -725,11 +732,12 @@ def shop_product(query: str) -> str:
 def detect_intents(query: str) -> dict[str, Any]:
     q = norm_digits(query).strip()
     ql = q.lower()
-    personal = bool(_PERSONAL.search(ql))
-    it: dict[str, Any] = {"personal": personal, "briefing": bool(_RX_BRIEF.search(ql))}
-    it["datetime"] = bool(_RX_DATE.search(ql))
-    it["weather"] = bool(_RX_WEATHER.search(ql))
-    it["prayer"] = bool(_RX_PRAYER.search(ql))
+    qn = lexicon.norm(q)  # dialect spellings folded (ه/ة, ي/ى, hamza): the word banks in lexicon.py match on this
+    personal = bool(_PERSONAL.search(ql)) or lexicon.cmd("personal", q)
+    it: dict[str, Any] = {"personal": personal, "briefing": bool(_RX_BRIEF.search(ql)) or lexicon.cmd("brief", q)}
+    it["datetime"] = bool(_RX_DATE.search(ql)) or lexicon.cmd("date", q)
+    it["weather"] = bool(_RX_WEATHER.search(ql)) or lexicon.cmd("weather", q)
+    it["prayer"] = bool(_RX_PRAYER.search(ql)) or lexicon.cmd("prayer", q)
     if it["briefing"]:
         it["weather"] = it["weather"] or "weather" in ql or "طقس" in ql
         it["prayer"] = it["prayer"] or "prayer" in ql or "صلاة" in ql
@@ -747,12 +755,12 @@ def detect_intents(query: str) -> dict[str, Any]:
     # places
     cat = ""
     for c, words in CAT_WORDS.items():
-        if any(_has_word(ql, w) for w in words):
+        if any(_has_word(ql, w) or _has_word(qn, w) for w in words):
             cat = c
             break
     it["places_cat"] = ""
     it["places_near"] = ""
-    wants_near = bool(_RX_NEAR.search(ql))
+    wants_near = bool(_RX_NEAR.search(ql)) or lexicon.cmd("near", q)
     if cat and (wants_near or "in " in ql or " في " in f" {ql} ") and not it["personal"] and not _RX_CREATE.search(ql):
         it["places_cat"] = cat
         m = re.search(r"\b(?:in|near|around|at|close to)\s+(?!me\b|my\b|here\b)(.+?)(?:\s+(?:open|that|which|with|please)\b|[?.!]|$)", q, re.I) \
@@ -763,7 +771,7 @@ def detect_intents(query: str) -> dict[str, Any]:
                 it["places_near"] = ""
 
     # directions
-    it["directions"] = bool(_RX_DIRECTIONS.search(ql)) and not it["personal"]
+    it["directions"] = (bool(_RX_DIRECTIONS.search(ql)) or lexicon.cmd("directions", q)) and not it["personal"]
     it["dest"], it["origin"], it["mode"] = "", "", "driving"
     if it["directions"]:
         if re.search(r"\b(walk|walking|on foot)\b|(مشي|مشيا|مشياً|على الأقدام)", ql):
@@ -789,14 +797,15 @@ def detect_intents(query: str) -> dict[str, Any]:
 
     # web
     tool_intent = it["datetime"] or it["weather"] or bool(it["places_cat"]) or it["directions"]
-    explicit = bool(_RX_WEB_EXPLICIT.search(ql))
-    fresh = bool(_RX_WEB_FRESH.search(ql)) and not personal
-    who = bool(_RX_WHO.search(ql)) and not personal and not tool_intent
-    doc_asked = bool(_RX_CREATE.search(ql)) and any(rx.search(ql) for _, rx in _DOC_KINDS)
+    explicit = bool(_RX_WEB_EXPLICIT.search(ql)) or lexicon.cmd("web_explicit", q)
+    fresh = (bool(_RX_WEB_FRESH.search(ql)) or lexicon.cmd("web_fresh", q)) and not personal
+    who = (bool(_RX_WHO.search(ql)) or lexicon.cmd("who", q)) and not personal and not tool_intent
+    create_asked = bool(_RX_CREATE.search(ql)) or lexicon.cmd("create", q)
+    doc_asked = create_asked and any(rx.search(ql) for _, rx in _DOC_KINDS)
     it["web"] = (explicit or fresh) and not (tool_intent and not explicit) and not (doc_asked and not explicit)
     # shopping: "cheapest X", "best price for X", "where to buy X", "أرخص X" -> a multi-store price search
     it["shopping"] = ""
-    if _RX_SHOP.search(ql) and not personal and not tool_intent and not doc_asked and not re.search(r"\b(remind|reminder|to-?do|note)\b|ذكرني|تذكير|سجل", ql):
+    if (_RX_SHOP.search(ql) or lexicon.cmd("shop", q)) and not personal and not tool_intent and not doc_asked and not re.search(r"\b(remind|reminder|to-?do|note)\b|ذكرني|تذكير|سجل", ql):
         product = shop_product(q)
         if len(re.findall(r"\w+", product)) >= 1 and len(product) >= 3:
             it["shopping"] = product
@@ -805,7 +814,7 @@ def detect_intents(query: str) -> dict[str, Any]:
 
     # documents
     it["doc"] = ""
-    if _RX_CREATE.search(ql) or re.search(r"\b(prompt|offer|template)\b", ql):
+    if create_asked or re.search(r"\b(prompt|offer|template)\b", ql):
         for kind, rx in _DOC_KINDS:
             if rx.search(ql):
                 it["doc"] = kind
@@ -876,11 +885,11 @@ def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
     struct = _DOC_STRUCTURE[kind][1 if ar else 0]
     topic = topic.strip() or ("[اكتب الموضوع هنا]" if ar else "[describe the topic here]")
     out = []
-    for target in ("Claude", "Gemini"):
+    for target in ("Claude", "Gemini", "ChatGPT"):
         if ar:
             tail = (
                 "أنشئ الملف مباشرة وأعطني رابط التحميل. إن لم تستطع، أعطني المحتوى كاملاً بتنسيق جاهز للنسخ."
-                if target == "Claude"
+                if target != "Gemini"
                 else "أنشئه في Google Slides/Docs/Sheets بحسب النوع بحيث أستطيع تصديره، وإن لم تستطع فأعطني المحتوى كاملاً جاهزاً للنسخ."
             )
             text = (
@@ -889,6 +898,7 @@ def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
                 f"الجمهور: [حدد الجمهور]\n"
                 f"اللغة: العربية الفصحى المهنية بأسلوب خليجي مهذب وواضح، دون ترجمة حرفية.\n"
                 f"الهيكل المطلوب: {struct}\n"
+                f"القالب/الملف: إن أرفقتُ قالباً أو نسخة سابقة من الملف فابنِ عليها واحتفظ بتنسيقها وأنماطها وترقيمها، ولا تبدأ من الصفر.\n"
                 f"الأسلوب: مختصر ومباشر ومبني على الحقائق.\n"
                 f"المعلومات التي سألصقها لك: [الصق الحقائق والأرقام هنا]. لا تخترع أرقاماً أو أسماء؛ "
                 f"واستخدم رموزاً مثل [العميل] و[المبلغ] لأي معلومة ناقصة أو سرية.\n"
@@ -897,7 +907,7 @@ def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
         else:
             tail = (
                 "Create the file directly and give me the download link. If you cannot, give me the complete content in a paste-ready format."
-                if target == "Claude"
+                if target != "Gemini"
                 else "Create it as the matching Google Slides / Docs / Sheets file so I can export it; if you cannot, give me the complete paste-ready content."
             )
             text = (
@@ -906,6 +916,7 @@ def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
                 f"Audience: [state the audience]\n"
                 f"Language: clear, natural business English.\n"
                 f"Structure: {struct}\n"
+                f"Template / existing file: if I attach a template or an earlier version of the file, build on it and keep its layout, styles and numbering; do not start from scratch.\n"
                 f"Tone: concise, direct, evidence-based.\n"
                 f"Facts I will paste: [paste facts and figures here]. Do not invent numbers or names; "
                 f"use placeholders such as [CLIENT] or [AMOUNT] for anything missing or confidential.\n"
@@ -924,7 +935,18 @@ def rewrite_prompts(masked_text: str, ar: bool) -> list[dict[str, str]]:
         ("Improve the wording below so it reads professional, clear and polite, in the same language as the text. "
          "Keep the meaning and facts, add nothing new. Give me two versions: formal and concise.\n\nText:\n")
     ) + masked_text
-    return [{"target": t, "kind": "rewrite", "text": text} for t in ("Claude", "Gemini")]
+    return [{"target": t, "kind": "rewrite", "text": text} for t in ("Claude", "Gemini", "ChatGPT")]
+
+
+def add_existing_file(prompts: list[dict[str, str]], name: str, ar: bool) -> list[dict[str, str]]:
+    """When a file with this name already exists on the PC, every prompt says: attach it and update THAT file in place."""
+    if ar:
+        line = (f"ملف موجود: سأرفق الملف «{name}». حدّث هذا الملف نفسه ولا تنشئ ملفاً جديداً؛ حافظ على التخطيط والأنماط والعناوين والترقيم "
+                f"وغيّر فقط ما أطلبه، ثم أعطني الملف المحدّث كاملاً.\n\n")
+    else:
+        line = (f"EXISTING FILE: I will attach my file \u201c{name}\u201d. Update THAT file instead of making a new one; keep its layout, styles, "
+                f"headings and numbering, change only what I ask, and give me the complete updated file back.\n\n")
+    return [{**p, "text": line + p["text"]} for p in prompts]
 
 
 def format_prompts(prompts: list[dict[str, str]]) -> str:

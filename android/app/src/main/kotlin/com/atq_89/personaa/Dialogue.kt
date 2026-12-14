@@ -111,6 +111,7 @@ object Dialogue {
     /** Called by the notification listener for every chat message. Does nothing unless it belongs to an open thread. */
     fun onIncoming(ctx: Context, sbn: StatusBarNotification, channel: String, title: String, addrHint: String, text: String, externalId: String) {
         if (channel !in ENGINES) return
+        if (VoiceNotes.isPlaceholder(text)) return // "🎤 Voice message": VoiceNotes brings the real words later
         val dlgMode = mode(ctx)
         if (dlgMode == "off") return
         val base = prefs(ctx).getString("base_url", "") ?: ""

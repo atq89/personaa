@@ -39,6 +39,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   static const MethodChannel _native = MethodChannel('personal_assistant/notifications');
 
   final _nameCtrl = TextEditingController();
+  final _aliasesCtrl = TextEditingController();
   final _emailCtrl = TextEditingController();
   final _phoneCtrl = TextEditingController();
   final _cityCtrl = TextEditingController(text: 'Riyadh');
@@ -131,7 +132,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     for (final c in [
-      _nameCtrl, _emailCtrl, _phoneCtrl, _cityCtrl, _countryCtrl, _backendCtrl, _tokenCtrl,
+      _nameCtrl, _aliasesCtrl, _emailCtrl, _phoneCtrl, _cityCtrl, _countryCtrl, _backendCtrl, _tokenCtrl,
       _confidentialCtrl, _voicePhraseCtrl, _geminiCtrl, _openAiCtrl, _emailUserCtrl, _emailPassCtrl,
       _emailImapCtrl, _emailSmtpCtrl, _haUrlCtrl, _haTokenCtrl, _twilioSidCtrl, _twilioTokenCtrl,
       _twilioNumCtrl, _arMessageCtrl,
@@ -185,6 +186,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       if (!mounted) return;
       setState(() {
         _nameCtrl.text = p.name;
+        _aliasesCtrl.text = p.aliases;
         _emailCtrl.text = p.email;
         _phoneCtrl.text = p.phone;
         _sleepStart = p.sleepStart;
@@ -251,6 +253,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
     );
     final payload = <String, dynamic>{
       'name': _nameCtrl.text.trim(),
+      'aliases': _aliasesCtrl.text.trim(),
       'email': _emailCtrl.text.trim(),
       'phone': _phoneCtrl.text.trim(),
       'sleep_start': _sleepStart,
@@ -685,6 +688,10 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                 },
               ),
               _field(_nameCtrl, AppI18n.t('Your name', 'الاسم')),
+              _field(
+                _aliasesCtrl,
+                AppI18n.t('Other names people call you (comma separated)', 'أسماء أخرى يناديك بها الناس (افصل بفاصلة)'),
+              ),
               _field(_emailCtrl, AppI18n.t('Email address', 'البريد الإلكتروني'), type: TextInputType.emailAddress),
               _field(_phoneCtrl, AppI18n.t('Phone number', 'رقم الجوال'), type: TextInputType.phone),
               Row(

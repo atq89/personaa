@@ -185,6 +185,13 @@ class _CallTranscriptsPanelState extends State<CallTranscriptsPanel> {
                         Pill(AppI18n.t('Ready', 'جاهز'), color: const Color(0xFF2E7D32), icon: Icons.check),
                     ],
                   ),
+                  if ((_vinfo['status'] ?? '').toString().isNotEmpty) ...[
+                    const SizedBox(height: 8),
+                    Text(
+                      '${AppI18n.t('Last voice message', 'آخر رسالة صوتية')}: ${_vinfo['status']}',
+                      style: TextStyle(fontSize: 12, color: cs.onSurfaceVariant),
+                    ),
+                  ],
                 ],
               ),
             ),

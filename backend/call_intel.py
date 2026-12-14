@@ -12,6 +12,8 @@ import re
 from datetime import datetime, timedelta
 from typing import Any, Callable
 
+import lexicon
+
 _AR_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩۰۱۲۳۴۵۶۷۸۹", "01234567890123456789")
 _WD_EN = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 _WD_AR = ["الاثنين", "الثلاثاء", "الأربعاء", "الخميس", "الجمعة", "السبت", "الأحد"]
@@ -40,8 +42,10 @@ def parse_when(text: str, now: datetime) -> tuple[str, str]:
         day = now + timedelta(days=1)
     elif re.search(r"\b(today|tonight)\b|اليوم|الليلة|الليله", t):
         day = now
-    elif re.search(r"next week|الأسبوع (?:القادم|الجاي|الجاى)|الاسبوع (?:القادم|الجاي)", t):
+    elif re.search(r"next week|الأسبوع (?:القادم|الجاي|الجاى|الجاى|اللي جاي)|الاسبوع (?:القادم|الجاي|الجاى|اللي جاي|الجاي)", t):
         day = now + timedelta(days=7)
+    elif lexicon.relative_days(t, now):
+        day = now + timedelta(days=int(lexicon.relative_days(t, now) or 0))
     else:
         for i, name in enumerate(_WD_EN):
             if re.search(rf"\b{name}\b", t):
@@ -105,7 +109,7 @@ def _fallback(text: str, now: datetime) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     seen: set[str] = set()
     for s in sents:
-        if not _ACTION_CUES.search(s):
+        if not _ACTION_CUES.search(s) and not lexicon.request_kinds(s):
             continue
         key = re.sub(r"\W+", "", s.lower())[:40]
         if key in seen:

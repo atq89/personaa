@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/services.dart';
 import 'package:local_auth/local_auth.dart';
 import 'package:material_ui/material_ui.dart';
@@ -13,8 +15,10 @@ import 'services/api_client.dart';
 import 'services/app_i18n.dart';
 import 'services/auto_sync_service.dart';
 import 'services/device_bridge.dart';
+import 'services/shared_files.dart';
 import 'services/voice_assistant.dart';
 import 'widgets/personaa_logo.dart';
+import 'widgets/ui_kit.dart';
 
 void main() {
   runApp(const PersonalAssistantApp());
@@ -153,8 +157,46 @@ class _AssistantShellState extends State<AssistantShell>
     super.dispose();
   }
 
+  bool _receiving = false;
+
+  /// Documents shared to Personaa from other apps are sent on to the PC, then shown in the Assistant tab.
+  Future<void> _receiveShared() async {
+    if (_receiving || !mounted || !_ready || _needsSetup || _locked) return;
+    _receiving = true;
+    try {
+      final files = await SharedFiles.take();
+      if (files.isEmpty || !mounted) return;
+      var any = false;
+      for (final f in files) {
+        try {
+          if (_api.isStandalone) {
+            Ui.toast(context, AppI18n.t('Sending files needs the PC server. Connect it in Settings first.', 'إرسال الملفات يحتاج خادم الكمبيوتر. اربطه من الإعدادات أولاً.'));
+            break;
+          }
+          final bytes = await File(f.path).readAsBytes();
+          final r = await _api.uploadDocument(f.name, bytes);
+          AgentScreen.noteSharedFile(r);
+          any = true;
+        } catch (e) {
+          AgentScreen.noteSharedFileFailed(f.name, e);
+          any = true;
+        } finally {
+          try {
+            await File(f.path).delete();
+          } catch (_) {}
+        }
+      }
+      if (any && mounted) _goTo(2);
+    } finally {
+      _receiving = false;
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      Future<void>.delayed(const Duration(milliseconds: 700), _receiveShared);
+    }
     if (_needsSetup || !_appLockEnabled || _authInProgress) return;
     if (state == AppLifecycleState.paused) {
       _pausedAt ??= DateTime.now();
@@ -202,6 +244,7 @@ class _AssistantShellState extends State<AssistantShell>
             totalCount: pendingCount,
           );
         }
+        _receiveShared();
       }
     } on MissingPluginException {
       if (mounted) setState(() => _locked = false);
@@ -235,6 +278,8 @@ class _AssistantShellState extends State<AssistantShell>
         _sync.start();
         if (_locked) {
           _unlock();
+        } else {
+          _receiveShared();
         }
       }
     } catch (_) {
@@ -253,7 +298,11 @@ class _AssistantShellState extends State<AssistantShell>
       });
       if (done) {
         _sync.start();
-        if (_locked) _unlock();
+        if (_locked) {
+          _unlock();
+        } else {
+          _receiveShared();
+        }
       }
     }
   }

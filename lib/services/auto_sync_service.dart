@@ -517,6 +517,7 @@ class AutoSyncService with WidgetsBindingObserver {
           subject: '',
           body: (m['body'] ?? '').toString(),
           externalId: (m['external_id'] ?? '').toString(),
+          isGroup: m['is_group'] == true,
         );
         remaining.remove(m);
         await _writePendingQueue(remaining);

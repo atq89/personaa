@@ -1,3 +1,5 @@
+import 'dart:io';
+import 'package:file_picker/file_picker.dart';
 import 'package:material_ui/material_ui.dart';
 import '../services/agent_prompts.dart';
 import '../services/api_client.dart';
@@ -5,6 +7,7 @@ import '../services/app_i18n.dart';
 import '../services/device_bridge.dart';
 import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
+import '../widgets/file_chip.dart';
 import '../widgets/prompt_buttons.dart';
 import '../widgets/ui_kit.dart';
 
@@ -13,6 +16,33 @@ class AgentScreen extends StatefulWidget {
   final DeviceBridge? device;
 
   const AgentScreen({super.key, required this.api, this.device});
+
+  /// A file that arrived through "Share > Personaa" (or was sent from elsewhere in the app): shows in the conversation with an Open button.
+  static void noteSharedFile(Map<String, dynamic> r) {
+    final file = AgentFile('${r['id']}', '${r['file']}', '${r['kind']}', '${r['version']}');
+    final replaced = r['replaced'] == true;
+    _AgentScreenState._history.add({'role': 'user', 'text': '📎 ${file.name}.${file.kind}'});
+    _AgentScreenState._history.add({
+      'role': 'assistant',
+      'text': AppI18n.t(
+        replaced
+            ? 'Replaced “${file.name}” on the PC (now version ${file.version}; the old copy is kept). Ask me to summarize it, answer a question about it, or change something in it.'
+            : 'Sent “${file.name}” to the PC. Ask me to summarize it, answer a question about it, or change something in it.',
+        replaced
+            ? 'استبدلت «${file.name}» على الكمبيوتر (النسخة ${file.version}، والقديمة محفوظة). اطلب مني تلخيصه أو الإجابة عن سؤال فيه أو تعديل شيء فيه.'
+            : 'أرسلت «${file.name}» إلى الكمبيوتر. اطلب مني تلخيصه أو الإجابة عن سؤال فيه أو تعديل شيء فيه.',
+      ),
+      'file': file.encode(),
+    });
+  }
+
+  static void noteSharedFileFailed(String name, Object error) {
+    _AgentScreenState._history.add({'role': 'user', 'text': '📎 $name'});
+    _AgentScreenState._history.add({
+      'role': 'assistant',
+      'text': AppI18n.t('Could not send “$name” to the PC: ${Ui.err(error)}', 'تعذر إرسال «$name» إلى الكمبيوتر: ${Ui.err(error)}'),
+    });
+  }
 
   @override
   State<AgentScreen> createState() => _AgentScreenState();
@@ -200,12 +230,14 @@ class _AgentScreenState extends State<AgentScreen> {
       );
       final parsed = AgentPrompt.split(rawReply);
       final reply = parsed.text;
+      final madeFile = AgentFile.find(rawReply);
       if (!mounted) return;
       setState(() {
         _history.add({
           'role': 'assistant',
           'text': reply,
           if (parsed.prompts.isNotEmpty) 'prompts': AgentPrompt.encodeList(parsed.prompts),
+          if (madeFile != null) 'file': madeFile.encode(),
         });
         _sending = false;
       });
@@ -218,6 +250,62 @@ class _AgentScreenState extends State<AgentScreen> {
         _history.add({
           'role': 'assistant',
           'text': AppI18n.t('Sorry, something went wrong: ${Ui.err(e)}', 'عذراً، حدث خطأ: ${Ui.err(e)}'),
+        });
+        _sending = false;
+      });
+    } finally {
+      _scrollToEnd();
+    }
+  }
+
+  /// Phone -> PC: picks a PDF / Word / PowerPoint / Excel / text file and sends it to the PC's documents folder.
+  /// Afterwards "summarize it", questions about it, or "change ... in it" work on that file.
+  Future<void> _attachFile() async {
+    if (_sending) return;
+    if (widget.api.isStandalone) {
+      Ui.toast(context, AppI18n.t('Sending files needs the PC server. Connect it in Settings first.', 'إرسال الملفات يحتاج خادم الكمبيوتر. اربطه من الإعدادات أولاً.'));
+      return;
+    }
+    final result = await FilePicker.platform.pickFiles(
+      type: FileType.custom,
+      allowedExtensions: const ['pdf', 'docx', 'pptx', 'xlsx', 'txt', 'md', 'csv', 'jpg', 'jpeg', 'png', 'webp'],
+      withData: true,
+    );
+    if (result == null || result.files.isEmpty) return;
+    final picked = result.files.first;
+    final bytes = picked.bytes ?? (picked.path != null ? await File(picked.path!).readAsBytes() : null);
+    if (bytes == null || !mounted) return;
+    setState(() {
+      _history.add({'role': 'user', 'text': '📎 ${picked.name}'});
+      _sending = true;
+    });
+    _scrollToEnd();
+    try {
+      final r = await widget.api.uploadDocument(picked.name, bytes);
+      final file = AgentFile('${r['id']}', '${r['file']}', '${r['kind']}', '${r['version']}');
+      final replaced = r['replaced'] == true;
+      if (!mounted) return;
+      setState(() {
+        _history.add({
+          'role': 'assistant',
+          'text': AppI18n.t(
+            replaced
+                ? 'Replaced “${file.name}” on the PC (now version ${file.version}; the old copy is kept). Ask me to summarize it, answer a question about it, or change something in it.'
+                : 'Sent “${file.name}” to the PC. Ask me to summarize it, answer a question about it, or change something in it.',
+            replaced
+                ? 'استبدلت «${file.name}» على الكمبيوتر (النسخة ${file.version}، والقديمة محفوظة). اطلب مني تلخيصه أو الإجابة عن سؤال فيه أو تعديل شيء فيه.'
+                : 'أرسلت «${file.name}» إلى الكمبيوتر. اطلب مني تلخيصه أو الإجابة عن سؤال فيه أو تعديل شيء فيه.',
+          ),
+          'file': file.encode(),
+        });
+        _sending = false;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _history.add({
+          'role': 'assistant',
+          'text': AppI18n.t('Could not send the file: ${Ui.err(e)}', 'تعذر إرسال الملف: ${Ui.err(e)}'),
         });
         _sending = false;
       });
@@ -285,6 +373,7 @@ class _AgentScreenState extends State<AgentScreen> {
                               item['text'] ?? '',
                               style: TextStyle(color: isUser ? cs.onPrimary : cs.onSurface),
                             ),
+                            if (!isUser) FileChip(AgentFile.decode(item['file']), api: widget.api),
                             if (!isUser) PromptButtons(AgentPrompt.decodeList(item['prompts'])),
                           ],
                         ),
@@ -320,6 +409,11 @@ class _AgentScreenState extends State<AgentScreen> {
                   if (mounted) setState(() => _voiceOn = next);
                 },
                 icon: Icon(_voiceOn ? Icons.volume_up_outlined : Icons.volume_off_outlined),
+              ),
+              IconButton(
+                tooltip: AppI18n.t('Send a file to the PC', 'إرسال ملف إلى الكمبيوتر'),
+                onPressed: _sending ? null : _attachFile,
+                icon: const Icon(Icons.attach_file),
               ),
               Expanded(
                 child: TextField(

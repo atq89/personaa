@@ -7,8 +7,15 @@ import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.service.notification.StatusBarNotification
 import org.json.JSONArray
 import org.json.JSONObject
+import java.net.HttpURLConnection
+import java.net.URL
+import java.net.URLEncoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 /**
  * WhatsApp voice messages: finds the audio files WhatsApp saved on the phone so the app can send them to the PC for
@@ -23,6 +30,9 @@ object VoiceNotes {
     private const val K_TREE = "tree_uri"
     private const val K_PLACEHOLDERS = "placeholders"
     private const val K_ASSIGNED = "assigned"
+    private const val K_STATUS = "status"
+    private const val K_SENT = "sent_keys"
+    private val claimed = HashSet<String>()
     private val EXT = setOf("opus", "ogg", "oga", "m4a", "aac", "mp3", "amr", "wav", "3gp")
 
     private fun prefs(ctx: Context) = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
@@ -92,6 +102,134 @@ object VoiceNotes {
         } catch (_: Throwable) {
         }
         return Pair("", "")
+    }
+
+    // ---------------------------------------------------------------- read it right away (does not wait for the next sync)
+    /** What the last voice message did ("uploaded, transcribing…", "no audio file found…"), shown in Settings. */
+    fun status(ctx: Context): String = prefs(ctx).getString(K_STATUS, "") ?: ""
+
+    private fun setStatus(ctx: Context, s: String) {
+        val t = SimpleDateFormat("HH:mm", Locale.US).format(Date())
+        prefs(ctx).edit().putString(K_STATUS, "$t  $s").apply()
+    }
+
+    private fun enc(s: String) = URLEncoder.encode(s, "UTF-8")
+
+    private fun http(url: String, method: String, token: String, body: ByteArray?, readTimeoutMs: Int): Pair<Int, String> {
+        val c = URL(url).openConnection() as HttpURLConnection
+        try {
+            c.requestMethod = method
+            c.connectTimeout = 15_000
+            c.readTimeout = readTimeoutMs
+            c.setRequestProperty("X-PA-Token", token)
+            if (body != null) {
+                c.doOutput = true
+                c.setRequestProperty("Content-Type", "application/octet-stream")
+                c.setFixedLengthStreamingMode(body.size)
+                c.outputStream.use { it.write(body) }
+            }
+            val code = c.responseCode
+            val stream = if (code in 200..299) c.inputStream else c.errorStream
+            return Pair(code, stream?.use { it.readBytes().toString(Charsets.UTF_8) } ?: "")
+        } finally {
+            c.disconnect()
+        }
+    }
+
+    /**
+     * A WhatsApp voice message just arrived (notification). Find its audio file, send it to the PC, wait for the text and
+     * hand that text to the caller dialogue, which answers or notes the request. The Inbox row is replaced by the PC.
+     */
+    fun onPlaceholder(ctx: Context, sbn: StatusBarNotification, title: String, address: String, text: String) {
+        if (!isPlaceholder(text)) return
+        notePlaceholder(ctx, title, address, text, sbn.postTime)
+        val cfg = ctx.getSharedPreferences("pa_dialogue", Context.MODE_PRIVATE)
+        val base = (cfg.getString("base_url", "") ?: "").trim().trimEnd('/')
+        val token = cfg.getString("token", "") ?: ""
+        if (base.isEmpty()) {
+            setStatus(ctx, "Voice message from $title: the PC server is not connected, so it cannot be read (PC mode only).")
+            return
+        }
+        java.lang.Thread {
+            try {
+                pipeline(ctx, sbn, title, address, base, token)
+            } catch (e: Throwable) {
+                setStatus(ctx, "Voice message from $title: failed (${e.javaClass.simpleName}: ${e.message ?: ""})")
+            }
+        }.start()
+    }
+
+    private fun pipeline(ctx: Context, sbn: StatusBarNotification, title: String, address: String, base: String, token: String) {
+        setStatus(ctx, "Voice message from $title: looking for the audio file…")
+        val sinceSec = sbn.postTime / 1000 - 240
+        val deadline = System.currentTimeMillis() + 150_000L
+        val sent = (prefs(ctx).getString(K_SENT, "") ?: "").split("\n").toHashSet()
+        var file: Map<String, Any?>? = null
+        while (file == null && System.currentTimeMillis() < deadline) {
+            for (f in scan(ctx, sinceSec, 12)) {
+                val key = "vn:${f["name"]}:${f["size"]}"
+                if ((f["sender"] as? String) != title || key in sent) continue
+                synchronized(claimed) { if (claimed.add(key)) file = f }
+                if (file != null) break
+            }
+            if (file == null) java.lang.Thread.sleep(5_000)
+        }
+        val f = file
+        if (f == null) {
+            setStatus(
+                ctx,
+                "Voice message from $title: no audio file found. Settings > Call transcripts: allow audio access and choose the " +
+                    "WhatsApp Voice Notes folder (WhatsApp must download the voice message)."
+            )
+            return
+        }
+        val key = "vn:${f["name"]}:${f["size"]}"
+        val bytes = read(ctx, f["ref"] as String)
+        if (bytes == null || bytes.isEmpty()) {
+            setStatus(ctx, "Voice message from $title: found ${f["name"]} but could not read it.")
+            return
+        }
+        setStatus(ctx, "Voice message from $title: sending ${bytes.size / 1024} KB to the PC…")
+        val started = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss", Locale.US).format(Date(((f["addedSec"] as Long) * 1000)))
+        val q = "source=voice_note&key=${enc(key)}&name=${enc(f["name"] as String)}&started=${enc(started)}" +
+            "&caller_name=${enc(title)}&caller_number=${enc(address)}"
+        val up = http("$base/call-archive/upload?$q", "POST", token, bytes, 120_000)
+        if (up.first == 403) {
+            setStatus(ctx, "Voice message from $title: Call transcripts are switched off (Settings > Call transcripts).")
+            return
+        }
+        if (up.first != 200) {
+            setStatus(ctx, "Voice message from $title: the PC refused the upload (code ${up.first}).")
+            synchronized(claimed) { claimed.remove(key) }
+            return
+        }
+        val id = JSONObject(up.second).optString("id")
+        prefs(ctx).edit().putString(K_SENT, (sent + key).toList().takeLast(200).joinToString("\n")).apply()
+        setStatus(ctx, "Voice message from $title: sent, being transcribed on the PC…")
+        val until = System.currentTimeMillis() + 6 * 60_000L
+        var rec = JSONObject()
+        while (System.currentTimeMillis() < until) {
+            val r = http("$base/call-archive/$id", "GET", token, null, 30_000)
+            if (r.first == 200) {
+                rec = JSONObject(r.second)
+                val st = rec.optString("status")
+                if (st == "done" || st == "error") break
+            }
+            java.lang.Thread.sleep(4_000)
+        }
+        when (rec.optString("status")) {
+            "done" -> {
+                val words = rec.optString("text").trim()
+                if (words.isEmpty()) {
+                    setStatus(ctx, "Voice message from $title: nothing could be heard in it.")
+                } else {
+                    setStatus(ctx, "Voice message from $title: read it. \"${words.take(60)}\"")
+                    Dialogue.onIncoming(ctx, sbn, "whatsapp", title, address, words, "voicenote:$id")
+                }
+            }
+            "error" -> setStatus(ctx, "Voice message from $title: the PC could not transcribe it: ${rec.optString("error").take(120)}")
+            else -> setStatus(ctx, "Voice message from $title: still being transcribed; the text will appear in the Inbox when ready.")
+        }
     }
 
     // ---------------------------------------------------------------- the folder the person picks (optional)

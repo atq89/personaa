@@ -6,6 +6,7 @@ import android.content.Intent
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.speech.RecognizerIntent
 import android.speech.tts.TextToSpeech
@@ -268,8 +269,75 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    // ---- Files shared INTO the app from other apps (WhatsApp, Gmail, Files ...): copied to the cache, collected by Dart ----
+    private val sharedFiles = ArrayList<Map<String, String>>()
+    private var sharedBusy = 0
+    private var lastSharedIntent: Intent? = null
+
+    @Suppress("DEPRECATION")
+    private fun collectSharedFiles(intent: Intent?) {
+        if (intent == null || intent === lastSharedIntent) return
+        val action = intent.action
+        if (action != Intent.ACTION_SEND && action != Intent.ACTION_SEND_MULTIPLE) return
+        lastSharedIntent = intent
+        val uris = ArrayList<Uri>()
+        try {
+            if (action == Intent.ACTION_SEND) {
+                val one = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                if (one != null) uris.add(one)
+            } else {
+                val many = if (Build.VERSION.SDK_INT >= 33) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)
+                }
+                if (many != null) uris.addAll(many)
+            }
+        } catch (_: Exception) {
+            return
+        }
+        if (uris.isEmpty()) return
+        synchronized(sharedFiles) { sharedBusy += uris.size }
+        Thread {
+            for (uri in uris) {
+                try {
+                    var name = "shared_file"
+                    contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) {
+                            val n = c.getString(0)
+                            if (!n.isNullOrBlank()) name = n
+                        }
+                    }
+                    val safe = File(name).name.ifBlank { "shared_file" }
+                    val dir = File(cacheDir, "shared")
+                    dir.mkdirs()
+                    val out = File(dir, "${System.nanoTime()}_$safe")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        out.outputStream().use { input.copyTo(it) }
+                    }
+                    if (out.length() > 0) {
+                        synchronized(sharedFiles) { sharedFiles.add(mapOf("path" to out.absolutePath, "name" to safe)) }
+                    }
+                } catch (_: Exception) {
+                } finally {
+                    synchronized(sharedFiles) { sharedBusy -= 1 }
+                }
+            }
+        }.start()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        collectSharedFiles(intent)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        collectSharedFiles(intent)
         ensureTts()
         MissedCallAutoReply.ensureWatching(this)
         VoiceAlarms.rearm(this)
@@ -280,6 +348,16 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                 when (call.method) {
                     "drainCapturedNotifications" -> {
                         result.success(AssistantNotificationListener.drainQueue(this))
+                    }
+                    "getSharedFiles" -> {
+                        val files = ArrayList<Map<String, String>>()
+                        var busy = 0
+                        synchronized(sharedFiles) {
+                            files.addAll(sharedFiles)
+                            sharedFiles.clear()
+                            busy = sharedBusy
+                        }
+                        result.success(mapOf("files" to files, "busy" to (busy > 0)))
                     }
                     "drainCapturedCalls" -> {
                         result.success(
@@ -462,7 +540,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                         }.start()
                     }
                     "voiceNoteInfo" -> result.success(
-                        mapOf("access" to CallRecordings.hasAccess(this), "folder" to VoiceNotes.hasTree(this))
+                        mapOf("access" to CallRecordings.hasAccess(this), "folder" to VoiceNotes.hasTree(this), "status" to VoiceNotes.status(this))
                     )
                     "voiceNoteScan" -> {
                         val since = (call.argument<Number>("sinceSec") ?: 0).toLong()
