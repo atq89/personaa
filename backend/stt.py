@@ -143,11 +143,18 @@ def _clean_segments(segs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def transcribe(src: Path, models_dir: Path, terms: list[str] | None = None, language: str | None = None) -> dict[str, Any]:
+_COMMAND_PROMPT = (
+    "أوامر صوتية لمساعد شخصي اسمه بيرسونا. Personaa, create a PowerPoint, Word, Excel, Ollama, summarize, reminder, calendar, "
+    "اعمل لي عرض تقديمي، ملف إكسل، ملخص، ذكّرني، موعد."
+)
+
+
+def transcribe(src: Path, models_dir: Path, terms: list[str] | None = None, language: str | None = None,
+               base_prompt: str | None = None) -> dict[str, Any]:
     """Transcribes one recording. `terms` = names/words to favour (owner, contacts); `language` forces en/ar when known."""
     model = _get_model(models_dir)
     names = [t for t in (terms or []) if t and len(t) < 40][:25]
-    prompt = _BASE_PROMPT + (" " + "، ".join(names) + "." if names else "")
+    prompt = (base_prompt or _BASE_PROMPT) + (" " + "، ".join(names) + "." if names else "")
     with tempfile.TemporaryDirectory(prefix="pa_stt_") as td:
         wav = prepare_audio(src, Path(td))
         kwargs: dict[str, Any] = dict(

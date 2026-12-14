@@ -28,6 +28,7 @@ import shutil
 import smtplib
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from typing import Any
@@ -44,6 +45,7 @@ import agent_brief  # noqa: E402
 import call_archive  # noqa: E402
 import dialogue_intel  # noqa: E402
 import lexicon  # noqa: E402
+import models  # noqa: E402
 import addressee  # noqa: E402
 import docs_service  # noqa: E402
 import ocr as ocr_engine  # noqa: E402
@@ -209,11 +211,17 @@ def _alloc_id(st: dict[str, Any]) -> int:
     return nid
 
 
+_TAGS_CACHE: dict[str, Any] = {"t": 0.0, "v": (False, [])}
+
+
 def _ollama_tags() -> tuple[bool, list[str]]:
+    if time.time() - float(_TAGS_CACHE["t"]) < 8 and _TAGS_CACHE["v"][0]:
+        return _TAGS_CACHE["v"]
     try:
         with urllib.request.urlopen(f"{OLLAMA_URL}/api/tags", timeout=4) as resp:
             data = json.loads(resp.read().decode("utf-8"))
             names = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
+            _TAGS_CACHE.update(t=time.time(), v=(True, names))
             return True, names
     except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
         return False, []
@@ -235,8 +243,13 @@ def _pick_ollama_model() -> str:
 _NO_THINK_UNSUPPORTED: set[str] = set()
 
 
-def ollama_chat(prompt: str, timeout: int = 55, messages: list[dict[str, str]] | None = None) -> str | None:
-    model = _pick_ollama_model()
+def ollama_chat(prompt: str, timeout: int = 55, messages: list[dict[str, str]] | None = None, json_mode: bool = False,
+                tier: str = "auto") -> str | None:
+    """tier: "small" (quick tasks), "large" (big file work) or "auto" (long prompts go large). The large model is used only when installed."""
+    plen = len(prompt) if not messages else sum(len(str(m.get("content", ""))) for m in messages)
+    model = models.choose(tier, plen, _ollama_tags()[1], _pick_ollama_model())
+    ollama_chat.last_error = ""  # type: ignore[attr-defined]
+    ollama_chat.last_model = model  # type: ignore[attr-defined]
     body: dict[str, Any] = {
         "model": model,
         "messages": messages if messages else [{"role": "user", "content": prompt}],
@@ -245,6 +258,8 @@ def ollama_chat(prompt: str, timeout: int = 55, messages: list[dict[str, str]] |
         # instructions); 8k fits the assistant context comfortably.
         "options": {"temperature": 0.3, "num_ctx": 8192},
     }
+    if json_mode:
+        body["format"] = "json"  # Ollama then only emits valid JSON (used for building files)
     # Qwen3/R1-style models "think" for a long time by default; the assistant
     # needs short answers, so ask them not to (falls back if unsupported).
     lower = model.lower()
@@ -264,20 +279,31 @@ def ollama_chat(prompt: str, timeout: int = 55, messages: list[dict[str, str]] |
                 text = (msg.get("content") or data.get("response") or "").strip()
                 # Strip optional <think>...</think> blocks if a reasoning model emits them
                 text = re.sub(r"<think>[\s\S]*?</think>", "", text).strip()
+                if not text:
+                    ollama_chat.last_error = "Ollama sent an empty reply"  # type: ignore[attr-defined]
                 return text or None
         except urllib.error.HTTPError as exc:
             if exc.code == 400 and "think" in body and attempt == 0:
                 _NO_THINK_UNSUPPORTED.add(model)
                 body.pop("think", None)
                 continue
+            ollama_chat.last_error = f"Ollama answered HTTP {exc.code} for model {model}"  # type: ignore[attr-defined]
+            print(f"[ollama] {ollama_chat.last_error}")  # type: ignore[attr-defined]
             return None
-        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError):
+        except (urllib.error.URLError, TimeoutError, OSError, json.JSONDecodeError) as exc:
+            why = "timed out after %ss" % timeout if isinstance(exc, TimeoutError) or "timed out" in str(exc).lower() else f"{type(exc).__name__}"
+            ollama_chat.last_error = f"Ollama {why} (model {model})"  # type: ignore[attr-defined]
+            print(f"[ollama] {ollama_chat.last_error}")  # type: ignore[attr-defined]
             return None
     return None
 
 
+ollama_chat.last_error = ""  # type: ignore[attr-defined]
+
+
 def ollama_chat_unlocked(
-    st: dict[str, Any], prompt: str, timeout: int = 55, messages: list[dict[str, str]] | None = None
+    st: dict[str, Any], prompt: str, timeout: int = 55, messages: list[dict[str, str]] | None = None, json_mode: bool = False,
+    tier: str = "auto",
 ) -> str | None:
     """Runs the (slow) LLM call WITHOUT holding STATE_LOCK.
 
@@ -288,12 +314,37 @@ def ollama_chat_unlocked(
     _save_state(st)
     STATE_LOCK.release()
     try:
-        return ollama_chat(prompt, timeout, messages)
+        return ollama_chat(prompt, timeout, messages, json_mode, tier)
     finally:
         STATE_LOCK.acquire()
         fresh = _load_state()
         st.clear()
         st.update(fresh)
+
+
+def _sync_prompt_drive_folder() -> None:
+    """The paste-ready Claude/Gemini/ChatGPT prompts mention the Drive folder only while Drive saving is switched on."""
+    try:
+        cfg = docs_service.settings(DATA_DIR)
+        agent_tools.DRIVE_FOLDER = cfg["drive_folder"] if cfg["drive_enabled"] else ""
+    except Exception:
+        agent_tools.DRIVE_FOLDER = ""
+
+
+def _doc_llm_bg(p_: str, t_: int = 80, js_: bool = False, tier_: str = "auto") -> str:
+    """Same as _doc_llm_for but for a background thread: it never touches the shared state or its lock."""
+    out = ollama_chat(p_, t_, None, js_, tier_) or ""
+    docs_service.LLM_ERROR = "" if out else str(getattr(ollama_chat, "last_error", "") or "")
+    return out
+
+
+def _doc_llm_for(st: dict[str, Any]) -> Any:
+    """LLM callable for the document builder: (prompt, timeout_seconds, json_mode) -> text; failures are explained to the user."""
+    def call(p_: str, t_: int = 80, js_: bool = False, tier_: str = "auto") -> str:
+        out = ollama_chat_unlocked(st, p_, timeout=t_, json_mode=js_, tier=tier_) or ""
+        docs_service.LLM_ERROR = "" if out else str(getattr(ollama_chat, "last_error", "") or "")
+        return out
+    return call
 
 
 def _run_unlocked(st: dict[str, Any], fn: Any, *args: Any) -> Any:
@@ -1966,6 +2017,7 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 "installed_models": installed,
                 "documents_ready": all(importlib.util.find_spec(m) is not None for m in ("docx", "pptx", "openpyxl", "pypdf")),
                 "ocr_ready": ocr_engine.find_tesseract() is not None and importlib.util.find_spec("pypdfium2") is not None,
+                "models": models.status(),
                 "kokoro_available": importlib.util.find_spec("kokoro") is not None,
                 "piper_arabic_available": (importlib.util.find_spec("piper") is not None or importlib.util.find_spec("piper_tts") is not None),
             })
@@ -1999,7 +2051,9 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             try:
                 lib = docs_service.library(DATA_DIR)
                 m_link = re.fullmatch(r"/documents/([^/]+)/link", path)
-                if path == "/documents":
+                if path == "/documents/settings":
+                    self._send_json(200, docs_service.drive_info(DATA_DIR))
+                elif path == "/documents":
                     self._send_json(200, docs_service.listing(lib))
                 elif m_link:
                     ent = lib.get(urllib.parse.unquote(m_link.group(1)))
@@ -2278,6 +2332,36 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             self._call_archive_upload(parsed)
             return
 
+        if path == "/voice/transcribe":
+            # Phone microphone -> Whisper on this PC (better than the phone's built-in dictation, Arabic + English).
+            prm_ = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items() if v}
+            length_ = int(self.headers.get("Content-Length", "0") or 0)
+            if length_ <= 1000 or length_ > 20 * 1024 * 1024:
+                self._send_json(400, {"error": "No audio received."})
+                return
+            if not call_stt.status()["installed"]:
+                self._send_json(503, {"error": "The speech engine is not installed on the PC (run start_pc_server.bat)."})
+                return
+            lang_ = prm_.get("lang", "").lower()[:2]
+            lang_ = lang_ if lang_ in ("ar", "en") else None
+            data_ = self.rfile.read(length_)
+            with tempfile.TemporaryDirectory(prefix="pa_cmd_") as td_:
+                wav_ = Path(td_) / "cmd.wav"
+                wav_.write_bytes(data_)
+                try:
+                    owner_, terms_ = _archive_owner_terms()
+                except Exception:
+                    owner_, terms_ = "", []
+                terms_ = [t for t in ["Personaa", "Ollama", "PowerPoint", "Excel", "Word", owner_] + list(terms_ or []) if t]
+                try:
+                    res_ = call_stt.transcribe(wav_, _call_archive().models, terms_[:20], lang_, base_prompt=call_stt._COMMAND_PROMPT)
+                except Exception as exc:
+                    self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+                    return
+            self._send_json(200, {"text": (res_.get("text") or "").replace("\n", " ").strip(), "language": res_.get("language", ""),
+                                  "model": res_.get("model", "")})
+            return
+
         if path == "/documents/upload":
             name_ = (urllib.parse.parse_qs(parsed.query).get("name") or [""])[0]
             length_ = int(self.headers.get("Content-Length", "0") or 0)
@@ -2318,6 +2402,24 @@ class PersonaaHandler(BaseHTTPRequestHandler):
             except docs_service.docreader.Pending as pend:
                 self._send_json(202, {"pending": True, "done": pend.done, "total": pend.total, "message": "Still reading the scan with OCR; ask again shortly."})
             except docs_service.docreader.ReadError as exc:
+                self._send_json(400, {"error": str(exc)})
+            except Exception as exc:
+                self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
+            return
+
+        if path in ("/documents/settings", "/drive/connect", "/drive/disconnect"):
+            import drive_sync
+
+            try:
+                if path == "/documents/settings":
+                    docs_service.set_settings(DATA_DIR, body)
+                    _sync_prompt_drive_folder()
+                elif path == "/drive/connect":
+                    drive_sync.start_connect(DATA_DIR)
+                else:
+                    drive_sync.disconnect(DATA_DIR)
+                self._send_json(200, docs_service.drive_info(DATA_DIR))
+            except (drive_sync.DriveError, docs_service.docgen.DocError) as exc:
                 self._send_json(400, {"error": str(exc)})
             except Exception as exc:
                 self._send_json(500, {"error": f"{type(exc).__name__}: {exc}"})
@@ -2447,7 +2549,6 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 audio_b64 = str(body.get("audio_base64", ""))
                 if audio_b64:
                     try:
-                        import tempfile
                         import whisper  # type: ignore
 
                         raw_bytes = base64.b64decode(audio_b64)
@@ -2551,10 +2652,14 @@ class PersonaaHandler(BaseHTTPRequestHandler):
 
                 # Word / PowerPoint / Excel: build or edit a real file on this PC (the same file is updated when one matches)
                 doc_res = None
-                if it.get("doc") in ("docx", "pptx", "xlsx") or docs_service.docgen.wants_update(query) or docs_service.wants_listing(query) or docs_service.relevant(query):
+                if it.get("doc") in ("docx", "pptx", "xlsx") or docs_service.docgen.wants_update(query) or docs_service.wants_listing(query) or docs_service.relevant(query) or docs_service.job_status_query(query):
+                    # Local model: raw text, nothing is masked. Web picture searches leave the PC, so those queries are masked.
+                    docs_service.docgen.docstyle.MASK = (
+                        (lambda q_: agent_tools.mask_outbound(q_, conf_terms, [owner] + known_names)[0]) if masking_on else (lambda q_: q_)
+                    )
                     doc_res = docs_service.handle_chat(
                         docs_service.library(DATA_DIR), query, str(it.get("doc") or ""), owner,
-                        lambda p_, t_=80: ollama_chat_unlocked(st, p_, timeout=t_) or "", ar_q,
+                        _doc_llm_for(st), ar_q, _doc_llm_bg,
                     )
                 if doc_res is not None:
                     reply = doc_res["reply"]
@@ -3032,6 +3137,10 @@ def main() -> None:
     srv = ThreadingHTTPServer((HOST, PORT), PersonaaHandler)
     tunnel_proc = _start_cloudflared(PORT)
     _call_archive()  # starts the background worker (call transcripts) and resumes unfinished jobs
+    _sync_prompt_drive_folder()
+    models.start(OLLAMA_URL, OLLAMA_MODEL)  # background: installs the large model when this PC can run it
+    if call_stt.status()["installed"]:  # load the speech model now so the first voice command is not slow
+        threading.Thread(target=lambda: call_stt._get_model(_call_archive().models), daemon=True).start()
     print("=" * 68)
     print("Personaa Private PC Server")
     print(f"Local URL      : http://{HOST}:{PORT}")

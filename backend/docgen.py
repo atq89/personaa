@@ -17,10 +17,12 @@ import copy
 import json
 import re
 import shutil
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable
 
+import docstyle
 import lexicon
 
 LLM = Callable[[str], str]
@@ -31,7 +33,11 @@ BUILTIN_TEMPLATES = {
     "letter": "docx", "memo": "docx", "report": "docx",
     "deck": "pptx",
     "tracker": "xlsx", "budget": "xlsx", "comparison": "xlsx",
+    "proposal": "docx", "minutes": "docx", "resume": "docx", "press-release": "docx", "agenda": "docx", "checklist": "docx",
+    "pitch": "pptx", "training": "pptx", "status": "pptx",
+    "project-plan": "xlsx", "inventory": "xlsx", "timesheet": "xlsx", "kpi": "xlsx",
 }
+DEFAULT_THEME = {"deck": "professional", "status": "professional", "pitch": "vibrant", "training": "modern"}  # PowerPoint templates only
 _MIME = {
     "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
     "pptx": "application/vnd.openxmlformats-officedocument.presentationml.presentation",
@@ -64,6 +70,9 @@ def _need(pkg: str, module: str) -> Any:
 
 
 # --------------------------------------------------------------------------- folders and index
+
+_INDEX_LOCK = threading.RLock()
+
 
 class Library:
     def __init__(self, root: Path) -> None:
@@ -114,6 +123,10 @@ class Library:
         return None
 
     def put(self, entry: dict[str, Any]) -> dict[str, Any]:
+        with _INDEX_LOCK:
+            return self._put(entry)
+
+    def _put(self, entry: dict[str, Any]) -> dict[str, Any]:
         items = self._load()
         for n, i in enumerate(items):
             if i.get("id") == entry.get("id"):
@@ -253,6 +266,10 @@ def _make_xlsx_template(stem: str, path: Path) -> None:
         "tracker": ["#", "Item", "Owner", "Status", "Due date", "Notes"],
         "budget": ["Category", "Item", "Planned", "Actual", "Difference"],
         "comparison": ["Criteria", "Option A", "Option B", "Option C"],
+        "project-plan": ["#", "Task", "Owner", "Start", "End", "Status", "% done"],
+        "inventory": ["SKU", "Item", "Location", "Quantity", "Unit cost", "Value"],
+        "timesheet": ["Date", "Task", "Hours", "Notes"],
+        "kpi": ["KPI", "Target", "Actual", "Variance", "Status"],
     }[stem]
     _style_header(ws, 1, headers)
     wb.create_sheet("Summary")
@@ -308,12 +325,31 @@ _STYLE_HINT = {
     ("pptx", "deck"): "10-12 slides unless told otherwise: opening, agenda, 6-8 content slides (one message per slide, at most 5 short bullets each), key numbers, recommendation / next steps, closing. Notes for each slide.",
     ("xlsx", "tracker"): "A tracker: columns #, Item, Owner, Status, Due date, Notes (adapt to the request). No totals row unless numbers are summed.",
     ("xlsx", "budget"): "A budget: Category, Item, Planned, Actual, Difference. totals true. Difference as the formula =D{row}-C{row}. Add a chart of Planned vs Actual per category.",
+    ("docx", "proposal"): "A business proposal: title, subtitle, executive summary, the need / background, proposed solution, scope and deliverables, timeline (table), pricing (table, only figures the request gives), why us, next steps.",
+    ("docx", "minutes"): "Meeting minutes: title, then sections: Date and attendees (paragraph), Agenda, Discussion (short bullets per item), Decisions, Action items as a table with columns Action, Owner, Due date.",
+    ("docx", "resume"): "A one-to-two page resume / CV: title = the person's name, subtitle = headline; sections Summary, Experience (bullets with results), Education, Skills, Languages. Never invent employers, dates or qualifications; use [placeholders].",
+    ("docx", "press-release"): "A press release: title = headline, subtitle = one-line summary, date, then dateline paragraph, 3-4 body paragraphs, a quote from [SPOKESPERSON], 'About [COMPANY]' section, media contact placeholder.",
+    ("docx", "agenda"): "A meeting agenda: title, a section with date/time/place/attendees, then a numbered agenda with time slots and owners (a table with Time, Topic, Owner), then 'Preparation needed'.",
+    ("docx", "checklist"): "A checklist or SOP: title, purpose and scope, then sections whose steps are short numbered or bullet items, ending with 'Sign-off' (a table with Name, Role, Date).",
+    ("pptx", "pitch"): "A pitch deck of 10-12 slides: title, problem, solution, market, product, how it works, traction/proof, business model, competition, team, the ask / next steps. One message per slide, at most 4 short bullets.",
+    ("pptx", "training"): "A training deck: title, objectives, agenda, 5-8 lesson slides (concept, short example, takeaway), a practice/quiz slide, summary, resources. Notes with the speaker script.",
+    ("pptx", "status"): "A project status deck of 6-8 slides: summary (RAG status), progress vs plan, milestones, key numbers, risks and issues, decisions needed, next steps.",
+    ("xlsx", "project-plan"): "A project plan: columns #, Task, Owner, Start, End, Status, % done; group phases as rows; no invented dates (use [date]) unless given.",
+    ("xlsx", "inventory"): "An inventory list: SKU, Item, Location, Quantity, Unit cost, Value; Value as the formula =D{row}*E{row}; totals true.",
+    ("xlsx", "timesheet"): "A timesheet: Date, Task, Hours, Notes; totals true.",
+    ("xlsx", "kpi"): "A KPI scorecard: KPI, Target, Actual, Variance (=D{row}-C{row}), Status; add a bar chart of Target vs Actual.",
     ("xlsx", "comparison"): "A comparison matrix: a Criteria column and one column per option, plus a final 'Total' or 'Verdict' row. Scores as numbers where possible.",
 }
 
 
-def plan_create_prompt(kind: str, template: str, brief: str, lang_ar: bool, facts: str = "") -> str:
+def plan_create_prompt(kind: str, template: str, brief: str, lang_ar: bool, facts: str = "", visuals: bool = False) -> str:
     hint = _STYLE_HINT.get((kind, template), "")
+    if template in BUILTIN_TEMPLATES:
+        hint += f' Also add "theme": the best fit for the audience, one of: {", ".join(docstyle.THEMES)}.'
+    if visuals and kind in ("docx", "pptx"):
+        hint += (' VISUALS: where a picture or chart really helps, add to a slide/section: "chart":{"type":"bar|line|pie","title":"","categories":[""],'
+                 '"series":[{"name":"","values":[0]}]} using ONLY numbers the request gives (never invent data), and/or "image":{"query":"2-5 plain English words for a generic stock photo, '
+                 'no names or confidential terms","caption":""}. At most 5 images in the whole file.')
     return (
         "You write the CONTENT of a business file as JSON. Output ONLY the JSON, no commentary.\n"
         f"File type: {kind}. Template: {template or 'default'}. {hint}\n"
@@ -336,7 +372,7 @@ def plan_update_prompt(kind: str, outline: str, instruction: str, lang_ar: bool)
                 '{"op":"replace_text","find":"","replace":""} | {"op":"delete_row","sheet":"Data","row":5}',
     }[kind]
     return (
-        "You edit an EXISTING file by listing small changes. Output ONLY a JSON array of operations, nothing else.\n"
+        "You edit an EXISTING file by listing small changes. Output ONLY a JSON object {\"ops\":[ ...operations... ]}, nothing else.\n"
         "Change only what the instruction asks; keep everything else exactly as it is. Use the numbers in the outline to point at the item to change. "
         "Never invent figures that the instruction does not give. "
         f"Write new text in {'Arabic' if lang_ar else 'English'} unless the surrounding text of the file uses another language.\n"
@@ -388,22 +424,26 @@ def normalize_spec(kind: str, data: Any, brief: str) -> dict[str, Any]:
             if not isinstance(s, dict):
                 continue
             sec = {"heading": _s(s.get("heading"), 160), "paragraphs": _list(s.get("paragraphs")), "bullets": _list(s.get("bullets")),
-                   "numbered": _list(s.get("numbered")), "table": _table(s.get("table"))}
-            if sec["heading"] or sec["paragraphs"] or sec["bullets"] or sec["numbered"] or sec["table"]:
+                   "numbered": _list(s.get("numbered")), "table": _table(s.get("table")),
+                   "chart": docstyle.norm_chart(s.get("chart")), "image": docstyle.norm_image(s.get("image"))}
+            if sec["heading"] or sec["paragraphs"] or sec["bullets"] or sec["numbered"] or sec["table"] or sec["chart"]:
                 secs.append(sec)
         spec = {k: _s(data.get(k), 300) for k in ("title", "subtitle", "date", "to", "from", "subject", "greeting", "closing", "sender")}
         spec["sections"] = secs
+        spec["theme"] = str(data.get("theme") or "").lower() if str(data.get("theme") or "").lower() in docstyle.THEMES else ""
         if not secs and not spec["title"]:
             return fallback_spec(kind, brief)
         return spec
     if kind == "pptx":
         slides = []
         for s in (data.get("slides") if isinstance(data.get("slides"), list) else [])[:40]:
-            if isinstance(s, dict) and (_s(s.get("title")) or _list(s.get("bullets"))):
-                slides.append({"title": _s(s.get("title"), 140), "bullets": _list(s.get("bullets"), 8), "notes": _s(s.get("notes"), 1500), "table": _table(s.get("table"))})
+            if isinstance(s, dict) and (_s(s.get("title")) or _list(s.get("bullets")) or docstyle.norm_chart(s.get("chart"))):
+                slides.append({"title": _s(s.get("title"), 140), "bullets": _list(s.get("bullets"), 8), "notes": _s(s.get("notes"), 1500), "table": _table(s.get("table")),
+                               "chart": docstyle.norm_chart(s.get("chart")), "image": docstyle.norm_image(s.get("image"))})
         if not slides and not _s(data.get("title")):
             return fallback_spec(kind, brief)
-        return {"title": _s(data.get("title"), 140), "subtitle": _s(data.get("subtitle"), 200), "slides": slides}
+        th = str(data.get("theme") or "").lower()
+        return {"title": _s(data.get("title"), 140), "subtitle": _s(data.get("subtitle"), 200), "slides": slides, "theme": th if th in docstyle.THEMES else ""}
     sheets = []
     for sh in (data.get("sheets") if isinstance(data.get("sheets"), list) else [])[:8]:
         if not isinstance(sh, dict):
@@ -417,7 +457,8 @@ def normalize_spec(kind: str, data: Any, brief: str) -> dict[str, Any]:
             ch = sh.get("chart") if isinstance(sh.get("chart"), dict) else None
             sheets.append({"name": re.sub(r"[\\/*?:\[\]]", " ", _s(sh.get("name"), 31) or "Data")[:31], "headers": headers, "rows": rows,
                            "totals": bool(sh.get("totals")), "chart": ch})
-    return {"sheets": sheets} if sheets else fallback_spec(kind, brief)
+    th = str(data.get("theme") or "").lower()
+    return {"sheets": sheets, "theme": th if th in docstyle.THEMES else ""} if sheets else fallback_spec(kind, brief)
 
 
 def _cell(v: Any) -> Any:
@@ -498,7 +539,8 @@ def _add_docx_table(doc: Any, tbl: dict[str, Any], before: Any, rtl: bool) -> No
     before._p.addprevious(t._tbl)
 
 
-def _fill_body(doc: Any, marker: Any, sections: list[dict[str, Any]], rtl: bool, letter: bool) -> None:
+def _fill_body(doc: Any, marker: Any, sections: list[dict[str, Any]], rtl: bool, letter: bool,
+               images: dict[str, dict[str, str]] | None = None, theme_name: str = "") -> None:
     """Inserts the sections before `marker` (a paragraph), then removes the marker."""
     def para(text: str, style: str | None = None) -> Any:
         p = marker.insert_paragraph_before(text, style=style)
@@ -517,6 +559,26 @@ def _fill_body(doc: Any, marker: Any, sections: list[dict[str, Any]], rtl: bool,
         if sec.get("table"):
             _add_docx_table(doc, sec["table"], marker, rtl)
             para("")
+        img = (images or {}).get((sec.get("image") or {}).get("query", "")) if sec.get("image") else None
+        if img:
+            from docx.shared import Cm, Pt  # type: ignore
+            pp = para("")
+            pp.add_run().add_picture(img["path"], width=Cm(14))
+            cap = para("Image: " + img["credit"][:170])
+            for r in cap.runs:
+                r.italic = True
+                r.font.size = Pt(8)
+        if sec.get("chart"):
+            from docx.shared import Cm  # type: ignore
+            png = docstyle.chart_png(sec["chart"], docstyle.theme(theme_name or "professional"))
+            if png:
+                import io as _io
+                para("").add_run().add_picture(_io.BytesIO(png), width=Cm(15))
+            else:  # Arabic labels cannot be drawn as a picture here: give the numbers as a table instead
+                ch = sec["chart"]
+                _add_docx_table(doc, {"headers": [""] + [x["name"] or f"Series {i + 1}" for i, x in enumerate(ch["series"])],
+                                      "rows": [[c] + [f"{x['values'][i]:g}" for x in ch["series"]] for i, c in enumerate(ch["categories"])]}, marker, rtl)
+                para("")
     marker._p.getparent().remove(marker._p)
 
 
@@ -544,7 +606,7 @@ def build_docx(template: Path, spec: dict[str, Any], out: Path) -> None:
     else:
         for r in marker.runs:
             r.text = ""
-    _fill_body(doc, marker, spec["sections"], rtl, letter=False)
+    _fill_body(doc, marker, spec["sections"], rtl, letter=False, images=spec.get("_images"), theme_name=spec.get("_theme", ""))
     # drop paragraphs left empty by unused placeholders at the top (keep one blank line at most)
     prev_blank = False
     for p in list(doc.paragraphs):
@@ -552,6 +614,8 @@ def build_docx(template: Path, spec: dict[str, Any], out: Path) -> None:
         if blank and prev_blank:
             p._p.getparent().remove(p._p)
         prev_blank = blank
+    if spec.get("_theme"):
+        docstyle.theme_docx(doc, spec["_theme"])
     doc.save(str(out))
 
 
@@ -748,6 +812,7 @@ def build_pptx(template: Path, spec: dict[str, Any], out: Path) -> None:
                     ph._element.getparent().remove(ph._element)
         if sd.get("notes"):
             s.notes_slide.notes_text_frame.text = sd["notes"]
+    docstyle.finish_pptx(prs, spec, spec.get("_theme", ""), spec.get("_images") or {}, rtl)
     prs.save(str(out))
 
 
@@ -926,6 +991,8 @@ def build_xlsx(template: Path, spec: dict[str, Any], out: Path) -> None:
     for ws in list(wb.worksheets):
         if len(wb.worksheets) > 1 and ws.max_row <= 1 and ws.max_column <= 1 and ws["A1"].value is None:
             wb.remove(ws)
+    if spec.get("_theme"):
+        docstyle.theme_xlsx(wb, spec["_theme"])
     wb.save(str(out))
 
 
@@ -1018,24 +1085,144 @@ _OUTLINE = {"docx": outline_docx, "pptx": outline_pptx, "xlsx": outline_xlsx}
 _APPLY = {"docx": apply_docx_ops, "pptx": apply_pptx_ops, "xlsx": apply_xlsx_ops}
 
 
-def create(lib: Library, llm: LLM, kind: str, brief: str, template: str = "", name: str = "", facts: str = "") -> dict[str, Any]:
-    """Builds a new file from a template and a request. Returns the index entry (id, file, name, kind, version...)."""
+# --------------------------------------------------------------------------- staged building (big files: outline first, then one small call per slide / section)
+def is_big(kind: str, template: str, brief: str, facts: str = "") -> bool:
+    """True when one model call is too much for a local model: decks, long reports/proposals, or a long brief."""
+    n = len(brief) + len(facts)
+    if kind == "pptx":
+        m = re.search(r"\b(\d{1,2})\s*(?:-|\s)?(?:slides?|شرائح|شريحة)", lexicon.norm(brief))
+        return not (m and int(m.group(1)) <= 5) or n > 1500
+    if kind == "docx":
+        return template in ("report", "proposal") or n > 1200
+    return False
+
+
+def estimate_items(kind: str, brief: str) -> int:
+    m = re.search(r"\b(\d{1,2})\s*(?:-|\s)?(?:slides?|شرائح|شريحة|pages?|صفحات|sections?|اقسام)", lexicon.norm(brief))
+    if m:
+        return max(2, min(14, int(m.group(1))))
+    return 11 if kind == "pptx" else 6
+
+
+def _lang_line(ar: bool) -> str:
+    return ("Arabic (clear professional Modern Standard Arabic, Gulf business tone)" if ar else "English (clear professional business English)")
+
+
+_PLAN_SCHEMA = {
+    "pptx": '{"title":"","subtitle":"","theme":"","slides":[{"title":"","goal":"one sentence: the single message of this slide"}]}',
+    "docx": '{"title":"","subtitle":"","date":"","to":"","from":"","subject":"","greeting":"","closing":"","sender":"","theme":"",'
+            '"sections":[{"heading":"","goal":"one sentence: what this section must say"}]}',
+}
+_PIECE_SCHEMA = {
+    "pptx": '{"title":"","bullets":[""],"notes":"","table":{"headers":[""],"rows":[[""]]}}',
+    "docx": '{"heading":"","paragraphs":[""],"bullets":[""],"numbered":[""],"table":{"headers":[""],"rows":[[""]]}}',
+}
+
+
+def _trim(t: str, n: int) -> str:
+    t = (t or "").strip()
+    return t if len(t) <= n else t[:n].rsplit(" ", 1)[0] + " …"
+
+
+def _ask_json(llm: LLM, prompt: str) -> tuple[Any, str]:
+    """One model call that must return JSON; asks once more when the answer was not JSON. Returns (data, problem)."""
+    raw = ""
+    try:
+        raw = llm(prompt)
+        data = _json_from(raw)
+        if data is None and (raw or "").strip():
+            raw = llm(prompt + "\nYour previous answer was not valid JSON. Reply with ONE valid JSON object only, starting with { and ending with }.")
+            data = _json_from(raw)
+    except Exception:
+        return None, "empty"
+    return data, ("" if data is not None else ("badjson" if (raw or "").strip() else "empty"))
+
+
+def staged_data(llm: LLM, kind: str, template: str, brief: str, ar: bool, facts: str = "", visuals: bool = False,
+                progress: Callable[[int, int], None] | None = None, budget_s: float = 900.0) -> tuple[Any, str, list[str]]:
+    """Builds the content of a deck / document in stages. Returns (data like a one-call answer, problem, titles that could not be written)."""
+    t0 = time.time()
+    hint = _STYLE_HINT.get((kind, template), "")
+    if template in BUILTIN_TEMPLATES:
+        hint += f' Also set "theme": the best fit for the audience, one of: {", ".join(docstyle.THEMES)}.'
+    rules = ("Never invent figures, names, dates or quantities that the request does not give; use [placeholders] such as [AMOUNT] where something is missing. "
+             "Output ONLY the JSON.")
+    plan, problem = _ask_json(llm, (
+        f"You plan the OUTLINE of a {kind} file. {rules}\nTemplate: {template or 'default'}. {hint}\nLanguage of all text: {_lang_line(ar)}.\n"
+        f"JSON schema: {_PLAN_SCHEMA[kind]}\n\nREQUEST:\n{_trim(brief, 2500)}\n" + (f"\nFACTS GIVEN:\n{_trim(facts, 1500)}\n" if facts.strip() else "")))
+    key = "slides" if kind == "pptx" else "sections"
+    tkey = "title" if kind == "pptx" else "heading"
+    items = [i for i in ((plan or {}).get(key) if isinstance(plan, dict) else []) or [] if isinstance(i, dict) and str(i.get(tkey) or "").strip()][: 14 if kind == "pptx" else 12]
+    if not items:
+        return None, problem or "badjson", []
+    titles = [str(i.get(tkey)).strip()[:100] for i in items]
+    outline = "\n".join(f"{n + 1}. {t}" for n, t in enumerate(titles))
+    vis = ""
+    if visuals:
+        vis = (' You MAY add "chart":{"type":"bar|line|pie","title":"","categories":[""],"series":[{"name":"","values":[0]}]} using ONLY numbers the request gives, and/or '
+               '"image":{"query":"2-5 plain English words for a generic stock photo, no names or confidential terms","caption":""}, only where it really helps.')
+    pieces: list[dict[str, Any]] = []
+    failed: list[str] = []
+    for n, it in enumerate(items):
+        if progress:
+            progress(n, len(items))
+        goal = str(it.get("goal") or "").strip()[:200]
+        piece = None
+        if time.time() - t0 < budget_s:
+            what = "ONE slide of a presentation" if kind == "pptx" else "ONE section of a document"
+            fill = ("At most 5 short bullets (about 12 words each) and 1-3 sentences of speaker notes. Use a table only to compare figures the request gives."
+                    if kind == "pptx" else "1-3 short paragraphs (or bullets / a table if the content is a list or figures).")
+            piece, _ = _ask_json(llm, (
+                f"You write {what} as JSON. {rules}\nWhole file: \"{str((plan or {}).get('title') or '')[:100]}\". Outline in order:\n{outline}\n"
+                f"This is item {n + 1} of {len(items)}: \"{titles[n]}\". Goal: {goal or 'cover this topic'}.\n{fill}{vis}\n"
+                f"Language of all text: {_lang_line(ar)}.\nJSON schema: {_PIECE_SCHEMA[kind]}\n\nREQUEST:\n{_trim(brief, 1800)}\n"
+                + (f"\nFACTS GIVEN:\n{_trim(facts, 1200)}\n" if facts.strip() else "")))
+        if not isinstance(piece, dict) or not piece:
+            failed.append(titles[n])
+            piece = {tkey: titles[n], "bullets": [goal] if goal else [], "paragraphs": [goal] if goal else []}
+        piece.setdefault(tkey, titles[n])
+        if not str(piece.get(tkey) or "").strip():
+            piece[tkey] = titles[n]
+        pieces.append(piece)
+    if progress:
+        progress(len(items), len(items))
+    data = {k: v for k, v in (plan or {}).items() if k != key}
+    data[key] = pieces
+    return data, ("empty" if len(failed) == len(items) else ""), failed
+
+
+def create(lib: Library, llm: LLM, kind: str, brief: str, template: str = "", name: str = "", facts: str = "",
+           staged: bool = False, progress: Callable[[int, int], None] | None = None) -> dict[str, Any]:
+    """Builds a new file from a template and a request. Returns the index entry (id, file, name, kind, version...).
+    staged=True writes a deck / document outline-first, one small model call per slide or section (used for big files)."""
     if kind not in KINDS:
         raise DocError(f"Unknown file type '{kind}' (use docx, pptx or xlsx)", "نوع الملف غير معروف (استخدم docx أو pptx أو xlsx)")
     tpath = lib.find_template(kind, template)
     ar = has_arabic(brief)
-    data = None
-    try:
-        data = _json_from(llm(plan_create_prompt(kind, tpath.stem, brief, ar, facts)))
-    except Exception:
-        data = None
+    data, problem, failed = None, "", []
+    visuals = docstyle.want_visuals(brief)
+    if staged and kind in ("pptx", "docx"):
+        data, problem, failed = staged_data(llm, kind, tpath.stem, brief, ar, facts, visuals, progress)
+    else:
+        data, problem = _ask_json(llm, plan_create_prompt(kind, tpath.stem, brief, ar, facts, visuals))
     spec = normalize_spec(kind, data, brief)
     title = spec.get("title") or (spec.get("sheets") or [{}])[0].get("name", "") or ""
     file = lib.unique_file(name or title or brief.strip().splitlines()[0][:40] or tpath.stem, kind)
     out = lib.files / file
-    _BUILD[kind](tpath, spec, out)
+    # look: a theme named in the request wins; otherwise the model's pick or the template's default, but only on the built-in
+    # templates (a template you dropped in keeps its own design unless you ask for a theme).
+    builtin = tpath.stem in BUILTIN_TEMPLATES
+    theme_name = docstyle.resolve_theme(brief) or ((spec.get("theme") or DEFAULT_THEME.get(tpath.stem, "")) if builtin else "")
+    spec["_theme"] = theme_name
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="pa_img_") as td:
+        if visuals and getattr(lib, "web_images", True) and kind in ("docx", "pptx"):
+            qs = [(x.get("image") or {}).get("query", "") for x in (spec.get("slides") or spec.get("sections") or []) if isinstance(x, dict)]
+            spec["_images"] = docstyle.prefetch([q for q in qs if q], Path(td))
+        _BUILD[kind](tpath, spec, out)
     entry = {"id": lib.new_id(), "file": file, "name": Path(file).stem, "kind": kind, "template": tpath.stem, "version": 1,
-             "created": _now(), "updated": _now(), "title": title, "source": "created", "used_ai": data is not None}
+             "created": _now(), "updated": _now(), "title": title, "source": "created", "used_ai": data is not None, "ai_problem": problem, "theme": theme_name,
+             "staged": bool(staged and kind in ("pptx", "docx")), "incomplete": failed}
     lib.put(entry)
     return entry
 
@@ -1137,13 +1324,39 @@ def template_from_text(text: str, kind: str) -> str:
     if kind == "docx":
         if re.search(r"\b(letter|cover letter)\b|خطاب|رساله رسميه", t):
             return "letter"
-        if re.search(r"\b(memo|memorandum|minutes)\b|مذكره|محضر|تعميم", t):
+        if re.search(r"\b(minutes|mom)\b|محضر", t):
+            return "minutes"
+        if re.search(r"\b(memo|memorandum)\b|مذكره|تعميم", t):
             return "memo"
+        if re.search(r"\b(proposal|quotation|bid)\b|عرض سعر|مقترح", t):
+            return "proposal"
+        if re.search(r"\b(resume|cv|curriculum)\b|سيره ذاتيه", t):
+            return "resume"
+        if re.search(r"\b(press release|announcement)\b|بيان صحفي|خبر صحفي", t):
+            return "press-release"
+        if re.search(r"\b(agenda)\b|جدول اعمال", t):
+            return "agenda"
+        if re.search(r"\b(checklist|sop|procedure|instructions)\b|قائمه تحقق|اجراءات|دليل اجراءات", t):
+            return "checklist"
         return "report"
     if kind == "xlsx":
+        if re.search(r"\b(project plan|gantt|schedule|timeline)\b|خطه مشروع|جدول زمني", t):
+            return "project-plan"
+        if re.search(r"\b(inventory|stock|warehouse)\b|مخزون|جرد", t):
+            return "inventory"
+        if re.search(r"\b(timesheet|attendance|hours)\b|ساعات العمل|حضور", t):
+            return "timesheet"
+        if re.search(r"\b(kpi|scorecard|dashboard)\b|مؤشرات الاداء|مؤشرات", t):
+            return "kpi"
         if re.search(r"\b(budget|cost|expenses?)\b|ميزانيه|تكاليف|مصاريف", t):
             return "budget"
         if re.search(r"\b(compar\w+|vs|versus|evaluation|scoring)\b|مقارنه|تقييم", t):
             return "comparison"
         return "tracker"
+    if re.search(r"\b(pitch|investor|startup)\b|عرض استثماري|مستثمر", t):
+        return "pitch"
+    if re.search(r"\b(training|course|lesson|workshop|onboarding)\b|تدريب|دوره|ورشه", t):
+        return "training"
+    if re.search(r"\b(status|progress|update report|weekly update)\b|حاله المشروع|تقرير تقدم", t):
+        return "status"
     return "deck"

@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:io';
 import 'package:device_calendar/device_calendar.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_contacts/flutter_contacts.dart' hide Event;
 import 'package:geolocator/geolocator.dart';
+import 'package:http/http.dart' as http;
 import 'package:permission_handler/permission_handler.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:timezone/data/latest.dart' as tz_data;
@@ -331,6 +333,10 @@ class DeviceBridge {
     try {
       final prefs = await SharedPreferences.getInstance();
       final lang = (prefs.getString('speech_lang') ?? '').trim();
+      if ((prefs.getString('voice_engine') ?? 'phone') == 'pc') {
+        final viaPc = await _listenViaPc(prefs, ch, lang);
+        if (viaPc != null) return viaPc; // null = the PC could not be used, so fall back to the phone's own dialog
+      }
       return (await ch.invokeMethod<String>('listenOnce', {
                 'prompt': prompt,
                 if (lang.isNotEmpty) 'language': lang,
@@ -339,6 +345,41 @@ class DeviceBridge {
           .trim();
     } catch (_) {
       return '';
+    }
+  }
+
+  /// Records one command on the phone and lets the PC's Whisper turn it into text (Arabic + English).
+  /// Returns the text ('' when nobody spoke) or null when the PC route is not available.
+  Future<String?> _listenViaPc(SharedPreferences prefs, MethodChannel ch, String lang) async {
+    final base = (prefs.getString('backend_url') ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    final token = (prefs.getString('api_token') ?? '').trim();
+    if (base.isEmpty || token.isEmpty) return null;
+    if (!await Permission.microphone.request().isGranted) return null;
+    String path = '';
+    try {
+      path = await ch.invokeMethod<String>('recordWav', {'maxSeconds': 25, 'silenceMs': 1600}) ?? '';
+      if (path == '!error') return null;
+      if (path.isEmpty) return '';
+      final bytes = await File(path).readAsBytes();
+      final code = lang.startsWith('ar') ? 'ar' : (lang.startsWith('en') ? 'en' : '');
+      final res = await http
+          .post(
+            Uri.parse('$base/voice/transcribe').replace(queryParameters: {if (code.isNotEmpty) 'lang': code}),
+            headers: {'X-PA-Token': token, 'Content-Type': 'audio/wav'},
+            body: bytes,
+          )
+          .timeout(const Duration(seconds: 45));
+      if (res.statusCode != 200) return null;
+      final text = (jsonDecode(utf8.decode(res.bodyBytes))['text'] ?? '').toString().trim();
+      return text;
+    } catch (_) {
+      return null;
+    } finally {
+      if (path.isNotEmpty && path != '!error') {
+        try {
+          await File(path).delete();
+        } catch (_) {}
+      }
     }
   }
 

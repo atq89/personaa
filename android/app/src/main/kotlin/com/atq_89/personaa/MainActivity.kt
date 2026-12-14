@@ -34,6 +34,7 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
     private var mediaPlayer: MediaPlayer? = null
     private var pendingTtsText: String? = null
     private var pendingSpeechResult: MethodChannel.Result? = null
+    private var pcRecording = false
     private var pendingFolderResult: MethodChannel.Result? = null
 
     override fun onInit(status: Int) {
@@ -757,6 +758,26 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
                             WakeWordService.pauseListening(false)
                             result.success("")
                         }
+                    }
+                    "recordWav" -> {
+                        // Records one spoken command for the PC's Whisper engine. "" = nobody spoke, "!error" = could not record.
+                        if (pendingSpeechResult != null || pcRecording) {
+                            result.success("")
+                            return@setMethodCallHandler
+                        }
+                        stopPlayback()
+                        pcRecording = true
+                        WakeWordService.pauseListening(true)
+                        val maxMs = (call.argument<Int>("maxSeconds") ?: 25) * 1000
+                        val silenceMs = call.argument<Int>("silenceMs") ?: 1600
+                        Thread {
+                            val path = try { PcRecorder.record(cacheDir, maxMs, silenceMs) } catch (_: Throwable) { null }
+                            runOnUiThread {
+                                pcRecording = false
+                                WakeWordService.pauseListening(false)
+                                result.success(path ?: "!error")
+                            }
+                        }.start()
                     }
                     else -> result.notImplemented()
                 }

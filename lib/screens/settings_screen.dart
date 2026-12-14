@@ -14,6 +14,7 @@ import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 import '../services/wake_word_bridge.dart';
 import '../widgets/call_transcripts_panel.dart';
+import '../widgets/documents_panel.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/wake_word_panel.dart';
 import 'setup_wizard_screen.dart';
@@ -94,6 +95,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   String _voiceEngine = 'pc'; // pc | openai | phone
   String _kokoroVoice = 'af_heart';
   String _speechLang = '';
+  String _voiceEngine = 'phone';
   String _assistantStyle = 'mate';
   List<Map<String, String>> _kokoroVoices = [];
   Map<String, bool> _perms = {};
@@ -158,6 +160,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       final dialogueMode = await DialogueBridge.mode();
       final voicePhrase = await VoiceAssistant.getPassphrase();
       final speechLang = (prefs.getString('speech_lang') ?? '').trim();
+      final voiceEngineSaved = (prefs.getString('voice_engine') ?? 'phone').trim();
       bool notifOk = false;
       try {
         notifOk = await _native.invokeMethod<bool>('isNotificationAccessEnabled') ?? false;
@@ -204,6 +207,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
         _quietHours = quiet;
         _voicePhraseCtrl.text = voicePhrase;
         _speechLang = speechLang;
+        _voiceEngine = voiceEngineSaved == 'pc' ? 'pc' : 'phone';
         _notifAccessEnabled = notifOk;
         _screeningEnabled = screening;
         _vaExact = vaExact;
@@ -304,6 +308,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('kokoro_voice', _kokoroVoice);
       await prefs.setString('speech_lang', _speechLang);
+      await prefs.setString('voice_engine', _voiceEngine);
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await VoiceService.setEngine(_voiceEngine);
@@ -852,6 +857,23 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
+                initialValue: _voiceEngine,
+                decoration: InputDecoration(
+                  labelText: AppI18n.t('Voice recognition engine', 'محرك التعرف على الصوت'),
+                  helperText: AppI18n.t(
+                    'PC Whisper is more accurate for Arabic + English; it needs the PC server. Falls back to the phone if the PC is off.',
+                    'Whisper على الكمبيوتر أدق للعربية والإنجليزية ويحتاج خادم الكمبيوتر. يعود لمحرك الهاتف إن كان الكمبيوتر مغلقاً.',
+                  ),
+                  helperMaxLines: 3,
+                ),
+                items: [
+                  DropdownMenuItem(value: 'phone', child: Text(AppI18n.t('Phone (Google speech)', 'الهاتف (Google)'))),
+                  DropdownMenuItem(value: 'pc', child: Text(AppI18n.t('PC Whisper (better)', 'Whisper على الكمبيوتر (أفضل)'))),
+                ],
+                onChanged: (v) => setState(() => _voiceEngine = v ?? 'phone'),
+              ),
+              const SizedBox(height: 10),
+              DropdownButtonFormField<String>(
                 initialValue: const ['', 'ar-SA', 'en-US'].contains(_speechLang) ? _speechLang : '',
                 decoration: InputDecoration(labelText: AppI18n.t('Microphone language', 'لغة الميكروفون')),
                 items: [
@@ -1081,6 +1103,12 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
             title: AppI18n.t('Call transcripts', 'نسخ المكالمات'),
             subtitle: AppI18n.t('Arabic and English text, summary and suggested actions', 'نص عربي وإنجليزي وملخص وإجراءات مقترحة'),
             children: [CallTranscriptsPanel(api: widget.api)],
+          ),
+          _section(
+            icon: Icons.folder_copy_outlined,
+            title: AppI18n.t('Documents & Drive', 'المستندات وDrive'),
+            subtitle: AppI18n.t('Where Word / PowerPoint / Excel files are saved, and Google Drive', 'مكان حفظ ملفات Word وPowerPoint وExcel وGoogle Drive'),
+            children: [DocumentsPanel(api: widget.api)],
           ),
           _section(
             icon: Icons.phone_missed_outlined,

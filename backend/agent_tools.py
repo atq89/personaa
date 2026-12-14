@@ -879,6 +879,9 @@ _DOC_STRUCTURE = {
 }
 
 
+DRIVE_FOLDER = ""  # set by pc_server when Google Drive saving is on: the prompts then ask the cloud AI to save there
+
+
 def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
     """Ready-to-paste prompts for Claude and Gemini. `topic` must already be masked."""
     fmt = _DOC_FORMAT[kind][1 if ar else 0]
@@ -902,7 +905,9 @@ def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
                 f"الأسلوب: مختصر ومباشر ومبني على الحقائق.\n"
                 f"المعلومات التي سألصقها لك: [الصق الحقائق والأرقام هنا]. لا تخترع أرقاماً أو أسماء؛ "
                 f"واستخدم رموزاً مثل [العميل] و[المبلغ] لأي معلومة ناقصة أو سرية.\n"
+                f"العناصر البصرية: أضف رسوماً بيانية ومخططات وصوراً مناسبة ومرخّصة للاستخدام من الإنترنت حيث تفيد، مع ذكر المصدر.\n"
                 f"المخرجات: {tail}"
+                + (f"\nالحفظ: احفظ الملف النهائي في مجلد Google Drive باسم «{DRIVE_FOLDER}» (استخدم اتصال Google Drive في حسابك إن كان مفعّلاً)، وإلا فأعطني الملف للتنزيل." if DRIVE_FOLDER else "")
             )
         else:
             tail = (
@@ -920,7 +925,9 @@ def build_doc_prompts(kind: str, topic: str, ar: bool) -> list[dict[str, str]]:
                 f"Tone: concise, direct, evidence-based.\n"
                 f"Facts I will paste: [paste facts and figures here]. Do not invent numbers or names; "
                 f"use placeholders such as [CLIENT] or [AMOUNT] for anything missing or confidential.\n"
+                f"Visuals: add relevant charts, diagrams and royalty-free images from the web where they help, and credit the sources.\n"
                 f"Output: {tail}"
+                + (f"\nSave: store the finished file in my Google Drive folder \"{DRIVE_FOLDER}\" (use your Google Drive connection if it is enabled in your settings); otherwise give me the file to download." if DRIVE_FOLDER else "")
             )
         out.append({"target": target, "kind": kind, "text": text})
     return out

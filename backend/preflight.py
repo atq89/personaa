@@ -53,7 +53,7 @@ def _have(mod: str) -> bool:
 
 
 def install_missing() -> None:
-    missing = [(m, p, why) for m, p, why in DOC_LIBS + [("qrcode", "qrcode", "QR pairing")] if not _have(m)]
+    missing = [(m, p, why) for m, p, why in DOC_LIBS + [("qrcode", "qrcode", "QR pairing"), ("googleapiclient", "google-api-python-client", "Google Drive"), ("google_auth_oauthlib", "google-auth-oauthlib", "Google Drive sign-in"), ("google_auth_httplib2", "google-auth-httplib2", "Google Drive")] if not _have(m)]
     if not missing:
         return
     names = [p for _, p, _ in missing]
@@ -144,9 +144,22 @@ def check_ollama() -> None:
         with urllib.request.urlopen(f"{url}/api/tags", timeout=4) as r:
             names = [m.get("name", "") for m in json.loads(r.read().decode("utf-8")).get("models", [])]
         if want in names or any(n.startswith(want) for n in names):
-            _ok(f"Local AI (Ollama) running, model {want} installed")
+            _ok(f"Local AI (Ollama) running, model {want} installed (quick tasks)")
         else:
-            _warn(f"Ollama is running but model {want} is not installed. Run:  ollama pull {want}")
+            _warn(f"Ollama is running but model {want} is not installed. The server downloads it on start, or run:  ollama pull {want}")
+        import models
+
+        big = models.large_name()
+        if not big:
+            print("  [..] Large model switched off (PA_LARGE_MODEL=off)")
+        elif models.large_installed(names):
+            _ok(f"Large model {big} installed (big files and long prompts)")
+        else:
+            vram = models.gpu_vram_mb()
+            if vram >= 11500:
+                print(f"  [..] GPU {vram // 1024} GB found: the server downloads {big} (about 9 GB) in the background after it starts")
+            else:
+                print(f"  [..] {big} not installed; it needs a GPU with ~12 GB (found {vram // 1024 if vram else 'none'}). Everything runs on {want}.")
     except Exception:
         _warn("Ollama is not answering yet (the bat starts it; summaries and edits need it).")
 
@@ -168,6 +181,27 @@ def quick_report() -> None:
     print("Document / OCR readiness:")
     check_libs()
     check_ocr(download=False)
+    check_drive()
+
+
+def check_drive() -> None:
+    try:
+        import docs_service
+        import drive_sync
+
+        cfg = docs_service.settings(DATA)
+        st = drive_sync.status(DATA)
+        _ok(f"Documents folder: {docs_service.library(DATA).root}")
+        if not cfg["drive_enabled"]:
+            print("  [..] Google Drive saving is off (turn it on in Personaa > Settings > Documents & Drive)")
+        elif st["connected"]:
+            _ok(f"Google Drive connected; files go to the folder '{cfg['drive_folder']}'")
+        elif not st["client_secret"]:
+            _warn(f"Google Drive is on but not set up: save your OAuth client file as {st['secret_path']}, then press Connect in the app")
+        else:
+            _warn("Google Drive is on but not connected: press Connect Google Drive in Personaa > Settings")
+    except Exception as exc:
+        _warn(f"Google Drive check skipped ({type(exc).__name__})")
 
 
 def main() -> int:
@@ -180,6 +214,7 @@ def main() -> int:
         selftest_documents()
         if ocr_ok:
             selftest_ocr()
+    check_drive()
     check_ollama()
     print("Startup check finished.\n")
     return 0

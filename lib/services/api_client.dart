@@ -515,7 +515,7 @@ class ApiClient {
             if (contactsSummary.isNotEmpty) 'phone_contacts': contactsSummary,
           }),
         )
-        .timeout(const Duration(seconds: 120));
+        .timeout(const Duration(seconds: 200));
     if (res.statusCode != 200) {
       _fail('Agent request', res);
     }
@@ -771,6 +771,13 @@ class ApiClient {
     final j = jsonDecode(utf8.decode(res.bodyBytes));
     return j is Map ? Map<String, dynamic>.from(j) : <String, dynamic>{};
   }
+
+  /// Where the PC saves documents and whether it also copies them to Google Drive.
+  Future<Map<String, dynamic>> documentSettings() => _callJson('GET', '/documents/settings', seconds: 10);
+  Future<Map<String, dynamic>> saveDocumentSettings(Map<String, dynamic> patch) =>
+      _callJson('POST', '/documents/settings', body: patch, seconds: 15);
+  Future<Map<String, dynamic>> driveConnect() => _callJson('POST', '/drive/connect', seconds: 15);
+  Future<Map<String, dynamic>> driveDisconnect() => _callJson('POST', '/drive/disconnect', seconds: 15);
 
   Future<CallArchiveSettings> fetchCallSettings() async =>
       CallArchiveSettings.fromJson(await _callJson('GET', '/call-archive/settings', seconds: 10));
