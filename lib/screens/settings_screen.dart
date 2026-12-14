@@ -95,7 +95,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
   String _voiceEngine = 'pc'; // pc | openai | phone
   String _kokoroVoice = 'af_heart';
   String _speechLang = '';
-  String _voiceEngine = 'phone';
+  String _sttEngine = 'phone'; // speech-to-text: phone | pc (Whisper)
   String _assistantStyle = 'mate';
   List<Map<String, String>> _kokoroVoices = [];
   Map<String, bool> _perms = {};
@@ -160,7 +160,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       final dialogueMode = await DialogueBridge.mode();
       final voicePhrase = await VoiceAssistant.getPassphrase();
       final speechLang = (prefs.getString('speech_lang') ?? '').trim();
-      final voiceEngineSaved = (prefs.getString('voice_engine') ?? 'phone').trim();
+      final sttEngineSaved = (prefs.getString('stt_engine') ?? 'phone').trim();
       bool notifOk = false;
       try {
         notifOk = await _native.invokeMethod<bool>('isNotificationAccessEnabled') ?? false;
@@ -207,7 +207,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
         _quietHours = quiet;
         _voicePhraseCtrl.text = voicePhrase;
         _speechLang = speechLang;
-        _voiceEngine = voiceEngineSaved == 'pc' ? 'pc' : 'phone';
+        _sttEngine = sttEngineSaved == 'pc' ? 'pc' : 'phone';
         _notifAccessEnabled = notifOk;
         _screeningEnabled = screening;
         _vaExact = vaExact;
@@ -308,7 +308,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
       final prefs = await SharedPreferences.getInstance();
       await prefs.setString('kokoro_voice', _kokoroVoice);
       await prefs.setString('speech_lang', _speechLang);
-      await prefs.setString('voice_engine', _voiceEngine);
+      await prefs.setString('stt_engine', _sttEngine);
       await VoiceService.setEnabled(_voiceEnabled);
       await VoiceService.setOpenAiVoice(_openAiVoice);
       await VoiceService.setEngine(_voiceEngine);
@@ -857,7 +857,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(
-                initialValue: _voiceEngine,
+                initialValue: _sttEngine,
                 decoration: InputDecoration(
                   labelText: AppI18n.t('Voice recognition engine', 'محرك التعرف على الصوت'),
                   helperText: AppI18n.t(
@@ -870,7 +870,7 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
                   DropdownMenuItem(value: 'phone', child: Text(AppI18n.t('Phone (Google speech)', 'الهاتف (Google)'))),
                   DropdownMenuItem(value: 'pc', child: Text(AppI18n.t('PC Whisper (better)', 'Whisper على الكمبيوتر (أفضل)'))),
                 ],
-                onChanged: (v) => setState(() => _voiceEngine = v ?? 'phone'),
+                onChanged: (v) => setState(() => _sttEngine = v ?? 'phone'),
               ),
               const SizedBox(height: 10),
               DropdownButtonFormField<String>(

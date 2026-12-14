@@ -333,7 +333,7 @@ class DeviceBridge {
     try {
       final prefs = await SharedPreferences.getInstance();
       final lang = (prefs.getString('speech_lang') ?? '').trim();
-      if ((prefs.getString('voice_engine') ?? 'phone') == 'pc') {
+      if ((prefs.getString('stt_engine') ?? 'phone') == 'pc') {
         final viaPc = await _listenViaPc(prefs, ch, lang);
         if (viaPc != null) return viaPc; // null = the PC could not be used, so fall back to the phone's own dialog
       }
