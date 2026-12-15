@@ -147,6 +147,26 @@ class AssistantMessage {
   /// Ready-made Claude/Gemini prompts when the sender asks for a document (PC mode).
   final List<Map<String, String>> docPrompts;
 
+  /// Every concrete action the message asks: who must do it, what, by when, and whether it is the owner's (PC mode).
+  final List<MessageAction> actions;
+
+  /// One concrete suggestion for the owner ("send it today", "wait for Omar").
+  final String nextStep;
+
+  /// How the owner is addressed: to | cc | list | named | group | direct ('' for old messages).
+  final String addressedRole;
+  final String addressedWhy;
+
+  /// The owner is only mentioned in the text, not asked to act.
+  final bool mentionedOnly;
+
+  /// The conversation chain this message belongs to, and where it stands now (see ThreadSheet).
+  final String threadId;
+  final String threadStatus;
+  final int threadCount;
+  final String threadLabel;
+  final String threadLabelAr;
+
   const AssistantMessage({
     required this.id,
     required this.channel,
@@ -168,6 +188,16 @@ class AssistantMessage {
     this.requestText = '',
     this.addressedTo = '',
     this.docPrompts = const [],
+    this.actions = const [],
+    this.nextStep = '',
+    this.addressedRole = '',
+    this.addressedWhy = '',
+    this.mentionedOnly = false,
+    this.threadId = '',
+    this.threadStatus = '',
+    this.threadCount = 0,
+    this.threadLabel = '',
+    this.threadLabelAr = '',
   })  : actionOwner = actionOwner ?? (actionRequired ? 'me' : 'none'),
         priority = priority ??
             (actionRequired
@@ -210,8 +240,39 @@ class AssistantMessage {
           for (final e in json['doc_prompts'] as List)
             if (e is Map) {for (final k in e.keys) k.toString(): (e[k] ?? '').toString()},
       ],
+      actions: [
+        if (json['actions'] is List)
+          for (final e in json['actions'] as List)
+            if (e is Map) MessageAction.fromJson(Map<String, dynamic>.from(e)),
+      ],
+      nextStep: _s(json['next_step'], ''),
+      addressedRole: _s(json['addressed_role'], ''),
+      addressedWhy: _s(json['addressed_why'], ''),
+      mentionedOnly: _b(json['mentioned_only'], false),
+      threadId: _s(json['thread_id'], ''),
+      threadStatus: _s(json['thread_status'], ''),
+      threadCount: _i(json['thread_count']),
+      threadLabel: _s(json['thread_label'], ''),
+      threadLabelAr: _s(json['thread_label_ar'], ''),
     );
   }
+}
+
+/// One action a message asks for (PC mode): [who] is "me" for the owner, otherwise the person's name.
+class MessageAction {
+  final String who;
+  final String text;
+  final String due;
+  final bool mine;
+
+  const MessageAction({required this.who, required this.text, this.due = '', this.mine = false});
+
+  factory MessageAction.fromJson(Map<String, dynamic> json) => MessageAction(
+        who: _s(json['who'], ''),
+        text: _s(json['do'], ''),
+        due: _s(json['due'], ''),
+        mine: _b(json['mine'], false),
+      );
 }
 
 class CallLogEntry {

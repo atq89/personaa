@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import '../models/assistant_models.dart';
 import 'api_client.dart';
 import 'app_i18n.dart';
+import 'background_bridge.dart';
 import 'call_recording_sync.dart';
 import 'dialogue_bridge.dart';
 import 'device_bridge.dart';
@@ -20,6 +21,7 @@ class AutoSyncService with WidgetsBindingObserver {
   static const String _prefAnnouncedCritical = 'pa_announced_critical_ids';
   static const String _prefQuietHours = 'voice_quiet_hours';
   static const String _prefSyncedToDevice = 'synced_to_device_cal_ids';
+  static const String _prefAnnouncedJob = 'pa_announced_doc_job';
 
   final ApiClient api;
   final DeviceBridge device;
@@ -55,6 +57,7 @@ class AutoSyncService with WidgetsBindingObserver {
 
   void start() {
     WidgetsBinding.instance.addObserver(this);
+    _beat();
     syncNow();
     _timer?.cancel();
     _alertTimer?.cancel();
@@ -66,6 +69,7 @@ class AutoSyncService with WidgetsBindingObserver {
     _alertTimer = Timer.periodic(
       const Duration(minutes: 1),
       (_) async {
+        _beat();
         if (await _isMetered() && ++_meteredAlertTicks % 5 != 0) return;
         checkProactiveAlerts();
       },
@@ -91,7 +95,20 @@ class AutoSyncService with WidgetsBindingObserver {
     return _meteredCache;
   }
 
+  /// Tells the background service the open app is alive and doing the work (so it waits).
+  Future<void> _beat({bool clear = false}) async {
+    if (BgOptions.background) return;
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setInt(BgOptions.prefHeartbeat, clear ? 0 : DateTime.now().millisecondsSinceEpoch);
+    } catch (_) {}
+  }
+
+  /// True on mobile data (used by the background runner to sync less often).
+  Future<bool> meteredNow() => _isMetered();
+
   void stop() {
+    _beat(clear: true);
     WidgetsBinding.instance.removeObserver(this);
     _timer?.cancel();
     _alertTimer?.cancel();
@@ -193,7 +210,7 @@ class AutoSyncService with WidgetsBindingObserver {
   }
 
   Future<void> _speakAlert(String text, {bool quiet = false}) async {
-    if (quiet) return;
+    if (quiet || BgOptions.background) return; // the closed app only notifies; native alarms do the spoken reminders
     await VoiceService.speak(text, vault: api.local.vault);
   }
 
@@ -268,7 +285,7 @@ class AutoSyncService with WidgetsBindingObserver {
     } catch (_) {}
 
     // 1. Spoken + notification reminders 15 min & 5 min before appointments
-    for (final a in appts) {
+    for (final a in (BgOptions.allow(BgOptions.appts) ? appts : const <AppointmentEntry>[])) {
       final start = DateTime.tryParse(a.startIso);
       if (start == null) continue;
       final mins = start.difference(now).inMinutes;
@@ -310,7 +327,7 @@ class AutoSyncService with WidgetsBindingObserver {
     // 2. Spoken daily/exercise reminders (window of 2 minutes so a delayed
     //    timer tick never skips one). Same notification id as the scheduled
     //    reminder, so the user sees one notification, not two.
-    try {
+    if (BgOptions.allow(BgOptions.appts)) try {
       final todayPrefix =
           '${now.year}-${now.month.toString().padLeft(2, '0')}-${now.day.toString().padLeft(2, '0')}';
       final rems = await api.fetchReminders();
@@ -354,7 +371,7 @@ class AutoSyncService with WidgetsBindingObserver {
     } catch (_) {}
 
     // 3. Critical unread messages -> voice prompt & interactive confirmation flow
-    try {
+    if (BgOptions.allow(BgOptions.critical)) try {
       await _loadAnnouncedCritical();
       final msgs = await api.fetchMessages(limit: 60);
       final unannouncedCritical = msgs
@@ -382,7 +399,7 @@ class AutoSyncService with WidgetsBindingObserver {
     } catch (_) {}
 
     // 4. Adaptive goal coaching tip (critical=4h, serious=12h, etc.)
-    try {
+    if (BgOptions.allow(BgOptions.tips)) try {
       final updatedGoal = await api.refreshAdaptiveGoalTip();
       if (updatedGoal != null) {
         await api.local.notifications.showInstant(
@@ -399,6 +416,35 @@ class AutoSyncService with WidgetsBindingObserver {
         );
       }
     } catch (_) {}
+
+    // 5. A document the PC finished building in the background (big decks and reports are built in stages)
+    if (BgOptions.allow(BgOptions.docs) && !api.isStandalone) {
+      try {
+        final job = await api.documentJob();
+        final j = job['job'];
+        if (j is Map && (j['state'] == 'done' || j['state'] == 'error') && j['fetched'] != true) {
+          final key = '${j['id']}:${j['state']}';
+          final prefs = await SharedPreferences.getInstance();
+          await prefs.reload();
+          if (prefs.getString(_prefAnnouncedJob) != key) {
+            await prefs.setString(_prefAnnouncedJob, key);
+            final name = (j['file'] ?? j['name'] ?? '').toString();
+            final ok = j['state'] == 'done';
+            await api.local.notifications.showInstant(
+              id: 9900,
+              title: ok
+                  ? AppI18n.t('Your document is ready', 'مستندك جاهز')
+                  : AppI18n.t('Document could not be built', 'تعذّر إنشاء المستند'),
+              body: ok
+                  ? AppI18n.t('“$name” is ready. Open the Assistant tab and ask “is it ready?” to get it.',
+                      '«$name» جاهز. افتح تبويب المساعد واسأل «هل هو جاهز؟» لاستلامه.')
+                  : AppI18n.t('Open the Assistant tab and ask “is it ready?” to see why.',
+                      'افتح تبويب المساعد واسأل «هل هو جاهز؟» لمعرفة السبب.'),
+            );
+          }
+        }
+      } catch (_) {}
+    }
   }
 
   /// Pushes one app appointment into the phone calendar and remembers it, so

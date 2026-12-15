@@ -414,9 +414,22 @@ def _job_reply(lib: docgen.Library, ar: bool) -> dict[str, Any] | None:
         done, total = int(job["done"]), max(int(job["total"]), 1)
         return {"reply": (f"⏳ ما زلت أبني الملف: {done} من {total} أجزاء جاهزة. اسألني مرة أخرى بعد قليل." if ar else
                           f"⏳ Still building: {done} of {total} parts written. Ask me again in a moment."), "entry": None, "existing": ""}
+    job["seen"] = True  # the person has been told, so the phone does not notify about it
     if job["state"] == "error":
         return {"reply": f"⚠️ {job['error']}", "entry": None, "existing": ""}
     return {"reply": job["reply"], "entry": job["entry"], "existing": ""}
+
+
+def job_notice(lib: docgen.Library) -> dict[str, Any]:
+    """The latest background build for the phone's "your document is ready" notification: {"job": null} or
+    {"job": {"id", "state": running|done|error, "name", "file", "done", "total"}}."""
+    with _JOB_LOCK:
+        job = _JOBS.get(str(lib.root))
+    if not job or time.time() - float(job["started"]) > JOB_KEEP_SECONDS:
+        return {"job": None}
+    ent = job.get("entry") or {}
+    return {"job": {"id": str(int(float(job["started"]))), "state": job["state"], "name": str(job["query"])[:80],
+                    "file": ent.get("file", ""), "fetched": bool(job.get("seen")), "done": int(job["done"]), "total": int(job["total"]), "error": str(job.get("error", ""))[:160]}}
 
 
 def handle_chat(lib: docgen.Library, query: str, doc_kind: str, owner: str, llm: Callable[..., str], ar: bool,

@@ -47,6 +47,7 @@ import dialogue_intel  # noqa: E402
 import lexicon  # noqa: E402
 import models  # noqa: E402
 import addressee  # noqa: E402
+import threads as chains  # noqa: E402
 import docs_service  # noqa: E402
 import ocr as ocr_engine  # noqa: E402
 import stt as call_stt  # noqa: E402
@@ -1032,6 +1033,98 @@ _PROMISE_RX = re.compile(
 )
 
 
+def _addr_hint(addr: dict[str, Any], owner: str, variants: set[str]) -> str:
+    """What the PC already knows about who a message is for (read from To/Cc, greeting, names in the text), for the AI prompt."""
+    f = addr.get("for")
+    if f not in ("me", "other", "everyone", "group", "shared"):
+        return ""
+    says = {
+        "me": "it is for the owner",
+        "other": "it is for someone else" + (f" ({addr['name']})" if addr.get("name") else ""),
+        "everyone": "it is for everyone, the owner included",
+        "group": "it is a group-chat message that names nobody, so it is not clearly for the owner",
+        "shared": "it was sent to several people and names none of them: only treat an action as the owner's when it clearly falls on him",
+    }[f]
+    role = {
+        "to": "The owner is in the To line.", "cc": "The owner is only in Cc.", "list": "The owner is not in To or Cc (distribution list or Bcc).",
+        "named": "The owner is named for an action in the text.", "group": "This is a group chat.", "direct": "",
+    }.get(str(addr.get("role", "")), "")
+    out = f"Addressing, read from the text itself: {says}. {role} "
+    if addr.get("mentioned"):
+        out += "The owner is only mentioned, not asked to act. "
+    if addr.get("others"):
+        out += "People the text asks to act: " + ", ".join(addr["others"][:5]) + ". "
+    if addr.get("owner_lines"):
+        out += "Sentences that name the owner: " + " | ".join(addr["owner_lines"]) + ". "
+    if addr.get("other_lines"):
+        out += "Sentences that name other people: " + " | ".join(addr["other_lines"]) + ". "
+    out += "The owner may also be called: " + ", ".join(sorted(variants)[:8]) + ".\n"
+    return out
+
+
+def _clean_actions(raw: Any, owner_variants: set[str]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    if not isinstance(raw, list):
+        return out
+    for a in raw[:8]:
+        if not isinstance(a, dict):
+            continue
+        who = str(a.get("who") or "").strip()[:40]
+        do = str(a.get("do") or a.get("action") or "").strip()[:200]
+        if not do:
+            continue
+        out.append({"who": "me" if chains.is_owner(who, owner_variants) else who, "do": do, "due": str(a.get("due") or "").strip()[:40],
+                    "mine": chains.is_owner(who, owner_variants)})
+    return out
+
+
+def _chain_for_row(
+    st: dict[str, Any], row: dict[str, Any], parsed_ai: dict[str, Any], addr: dict[str, Any], chain_th: dict[str, Any] | None,
+    owner_variants: set[str], *, text: str, subj: str, chan: str, sname: str, saddr: str, is_group: bool, ext_thread: str, in_reply_to: str,
+    refs: list[str], mid_header: str, mtype: str, action_req: bool, action_owner: str, request_text: str, addressed_other: bool, is_ar: bool,
+) -> None:
+    """Fills the per-message detail (role, actions, next step) and adds this message to its conversation chain."""
+    actions = _clean_actions(parsed_ai.get("actions"), owner_variants)
+    if addressed_other:
+        actions = [{**a, "who": a["who"] if a["who"] != "me" else (addr.get("name") or "someone else"), "mine": False} for a in actions]
+    if action_req and not any(a["mine"] for a in actions) and request_text:
+        actions.insert(0, {"who": "me", "do": request_text[:200], "due": "", "mine": True})
+    if not action_req:
+        actions = [{**a, "who": a["who"] if not a["mine"] else "", "mine": False} for a in actions if not a["mine"]]
+    row["actions"] = actions
+    row["next_step"] = str(parsed_ai.get("next_step") or "").strip()[:200]
+    row["addressed_role"] = str(addr.get("role", ""))
+    row["addressed_why"] = str(addr.get("why", ""))
+    row["mentioned_only"] = bool(addr.get("mentioned")) and not action_req
+    th = chain_th or chains.find(st, chan=chan, sname=sname, saddr=saddr, subj=subj, ext_thread=ext_thread, in_reply_to=in_reply_to, refs=refs, is_group=is_group)
+    if th is None:
+        return
+    active = th.get("status") in chains.OPEN_STATES
+    handoff = str(parsed_ai.get("handoff_to") or "").strip()[:40] or chains.handoff_target(text)
+    if handoff and (lexicon.norm(handoff) in lexicon.norm(sname) or handoff.lower() in ("none", "no", "n/a")):
+        handoff = ""
+    ai_resolves = parsed_ai.get("resolves") is True or str(parsed_ai.get("resolves")).strip().lower() == "true"
+    rule_resolves = active and not action_req and len(text) < 600 and chains.says_resolved(text)
+    resolves = (ai_resolves or rule_resolves) and not action_req and bool(th.get("events"))
+    who_other = addr.get("name") or (addr.get("others") or [""])[0]
+    if resolves:
+        kind_ev, owner_after = "resolved", ""
+    elif handoff:
+        kind_ev, owner_after = "handoff", handoff
+    elif action_req:
+        kind_ev, owner_after = "request", "me"
+    elif addressed_other and mtype in ("request", "question", "problem"):
+        kind_ev, owner_after = "request_other", who_other
+    elif action_owner == "them":
+        kind_ev, owner_after = "promise", re.sub(r"<[^>]+>", "", sname).strip()
+    else:
+        kind_ev, owner_after = "update", ""
+    act_txt = request_text or (actions[0]["do"] if actions else "")
+    chains.record(st, th, row, kind=kind_ev, owner_after=owner_after, handoff_to=handoff, action=act_txt, role=str(addr.get("role", "")),
+                  variants=owner_variants, mid_header=mid_header)
+    row["thread_id"] = th["id"]
+
+
 def _ingest_message_locked(
     st: dict[str, Any],
     *,
@@ -1047,6 +1140,10 @@ def _ingest_message_locked(
     bulk: bool = False,
     labels: Any = (),
     is_group: bool = False,
+    ext_thread: str = "",
+    in_reply_to: str = "",
+    refs: Any = (),
+    mid_header: str = "",
 ) -> dict[str, Any]:
     skey = _sender_key(sname, saddr)
     if skey and skey in _ignored_keys(st):
@@ -1087,10 +1184,13 @@ def _ingest_message_locked(
     prof = st["profile"]
     owner = str(prof.get("name", "User"))
     owner_email = str(prof.get("email", ""))
-    addr = addressee.who_is_it_for(
+    addr = addressee.analyze(
         text, owner, owner_email, aliases=_owner_aliases(prof), phone=str(prof.get("phone", "")),
         to_header=to_header, cc_header=cc_header, is_group=is_group,
     )
+    owner_variants = addressee.owner_variants(owner, _owner_aliases(prof))
+    chain_th = chains.find(st, chan=chan, sname=sname, saddr=saddr, subj=subj, ext_thread=ext_thread, in_reply_to=in_reply_to,
+                           refs=list(refs or []), is_group=is_group, create=False) if kind == "human" else None
     addressed_other = addr["for"] == "other"
     group_unaddressed = addr["for"] == "group"
     addressed_to = {"other": f"other:{addr['name']}" if addr["name"] else "other", "group": "group"}.get(addr["for"], addr["for"])
@@ -1125,7 +1225,8 @@ def _ingest_message_locked(
         f"{f'To: {to_header}' + chr(10) if to_header else ''}"
         f"{f'Cc: {cc_header}' + chr(10) if cc_header else ''}"
         f"Subject: {subj}\nBody: {text}\n"
-        f"{('Addressing, read from the text itself: ' + ({'me': 'it is for the owner', 'other': 'it is for someone else' + (' (' + addr['name'] + ')' if addr['name'] else ''), 'everyone': 'it is for everyone, the owner included', 'group': 'it is a group-chat message that names nobody, so it is not clearly for the owner'}[addr['for']]) + '. The owner may also be called: ' + ', '.join(sorted(addressee.owner_variants(owner, _owner_aliases(prof)))[:8]) + '.' + chr(10)) if addr['for'] in ('me', 'other', 'everyone', 'group') else ''}"
+        f"{_addr_hint(addr, owner, owner_variants)}"
+        f"{chains.context_for_prompt(chain_th, owner)}"
         f"{('Available calendar slots (next days, local time): ' + json.dumps(slots[:8]) + chr(10)) if slots else ''}\n"
         f"{('Word cues found in the text (a hint, not proof): ' + ', '.join(rules.get('kinds') or []) + chr(10)) if kind == 'human' and rules.get('kinds') else ''}"
         "STEP 1 - message_type (pick exactly one):\n"
@@ -1148,12 +1249,18 @@ def _ingest_message_locked(
         "Otherwise problem_reported, response_needed, info_delivered or general. "
         + ("If the sender confirms a specific slot from the available list, put it in chosen_slot_iso; if they ask to meet without picking a time, offer 2-3 of the available slots in suggested_reply.\n" if slots else "Do not propose meeting times.\n")
         + "action_owner = who must act next: me = the owner must do or answer something; them = the sender (or someone else) promised or must still do something and the owner is just waiting; none = nobody needs to act.\n"
+        "actions: EVERY concrete action the message asks, one entry each: who = \"me\" when the owner must do it, otherwise the person's name; do = the specific action in a few words; due = deadline or \"\". "
+        "An action belongs to the owner only if he is named for it, is the only addressee, or the task clearly falls to his role. Another person's action is NOT the owner's. "
+        "handoff_to = the name of the person the task is passed to when the message forwards, reassigns or says someone else will take over (else \"\"). "
+        "resolves = true only if THIS message says an earlier request in the conversation is now done, approved, cancelled or no longer needed (else false). "
+        "next_step = ONE concrete suggestion for the owner (what to do now, or \"wait for X\" / \"nothing to do\"), short.\n"
         "analysis: for info_only/social ONE short line: what it means for the owner and that nothing is needed. For request/question/problem: why it matters and the 1-2 sensible options. Never invent facts.\n"
         f"suggested_reply: ONLY for request, question or problem. For info_only and social leave it empty: the owner does not need to reply. {lang_rule} Never write generic filler.\n"
         f"{agent_tools.WRITING_GUIDE}\n\n"
         'Return ONLY JSON: {"message_type":"info_only|request|question|problem|social","summary":"","request":"",'
         '"intent_type":"meeting_request|problem_reported|response_needed|info_delivered|general",'
         '"priority":"critical|action_needed|attention|not_important","action_owner":"me|them|none",'
+        '"actions":[{"who":"me","do":"","due":""}],"handoff_to":"","resolves":false,"next_step":"",'
         '"chosen_slot_iso":"","analysis":"","suggested_reply":""}'
     )
     # Another request may have stored the same message while the AI was busy.
@@ -1288,6 +1395,14 @@ def _ingest_message_locked(
         "request_text": request_text,
         "addressed_to": addressed_to if kind == "human" else "",
     }
+    if kind == "human":
+        try:
+            _chain_for_row(st, row, parsed_ai, addr, chain_th, owner_variants, text=text, subj=subj, chan=chan, sname=sname, saddr=saddr, is_group=is_group,
+                           ext_thread=ext_thread, in_reply_to=in_reply_to, refs=list(refs or []), mid_header=mid_header,
+                           mtype=mtype, action_req=action_req, action_owner=action_owner, request_text=request_text, addressed_other=addressed_other,
+                           is_ar=is_msg_ar)
+        except Exception as exc:  # noqa: BLE001  the chain is an extra: a bug there must never lose a message
+            print(f"[chains] {type(exc).__name__}: {exc}")
     if voice_pending and kind == "human":
         row.update(
             message_type="voice_pending", priority="attention", action_required=0, action_owner="none", suggested_reply="",
@@ -1436,7 +1551,7 @@ def _imap_collect(
                 frm = _decode_mime_header(msg.get("From")) or "Unknown"
                 _, frm_addr = parseaddr(frm)
                 subj = _decode_mime_header(msg.get("Subject")) or "(No subject)"
-                body_text = _extract_email_body(msg) or subj
+                body_text = chains.strip_quoted(_extract_email_body(msg)) or subj
                 rows.append({
                     "ext_id": ext_id,
                     "msg_id": msg_id,
@@ -1446,6 +1561,8 @@ def _imap_collect(
                     "text": body_text[:4000],
                     "to_h": _decode_mime_header(msg.get("To")),
                     "cc_h": _decode_mime_header(msg.get("Cc")),
+                    "in_reply_to": (_decode_mime_header(msg.get("In-Reply-To")).split() or [""])[0],
+                    "refs": _decode_mime_header(msg.get("References")).split()[-6:],
                     "bulk": bool(msg.get("List-Unsubscribe") or msg.get("List-Id"))
                     or str(msg.get("Precedence", "")).strip().lower() in ("bulk", "list", "junk"),
                 })
@@ -1473,6 +1590,10 @@ def _ingest_email_batch_locked(st: dict[str, Any], rows: list[dict[str, Any]], t
             use_ai=use_ai,
             bulk=bool(r.get("bulk")),
             labels=r.get("labels") or (),
+            ext_thread=str(r.get("thread_id") or ""),
+            in_reply_to=str(r.get("in_reply_to") or ""),
+            refs=r.get("refs") or (),
+            mid_header=str(r.get("msg_id") or ""),
         )
         if row.get("ignored"):
             skipped.append(r["ext_id"])
@@ -1528,6 +1649,32 @@ def _gmail_get(url: str, token: str, timeout: float) -> dict[str, Any]:
         return json.loads(resp.read().decode("utf-8"))
 
 
+def _gmail_body_text(payload: dict[str, Any]) -> str:
+    """Plain text of a Gmail API message payload (text/plain part, else the HTML part with tags removed)."""
+    def walk(p: dict[str, Any], want: str) -> str:
+        if str(p.get("mimeType", "")).lower() == want and (p.get("body") or {}).get("data"):
+            try:
+                raw = base64.urlsafe_b64decode(str(p["body"]["data"]) + "=" * (-len(str(p["body"]["data"])) % 4))
+                return raw.decode("utf-8", errors="replace")
+            except Exception:
+                return ""
+        for sub in p.get("parts") or []:
+            got = walk(sub, want)
+            if got:
+                return got
+        return ""
+
+    txt = walk(payload, "text/plain").strip()
+    if txt:
+        return txt
+    html = walk(payload, "text/html")
+    if html:
+        html = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", html)
+        html = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</li>", "\n", html)
+        return re.sub(r"[ \t]+", " ", re.sub(r"<[^>]+>", " ", html)).strip()
+    return ""
+
+
 def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float) -> tuple[list[dict[str, Any]], int]:
     """Gmail API part of a sync; runs WITHOUT STATE_LOCK. Returns (new emails newest-first, not downloaded)."""
     ids: list[str] = []
@@ -1551,6 +1698,7 @@ def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float
             detail = _gmail_get(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}"
                 "?format=metadata&metadataHeaders=From&metadataHeaders=Subject&metadataHeaders=To&metadataHeaders=Cc"
+                "&metadataHeaders=Message-ID&metadataHeaders=In-Reply-To&metadataHeaders=References"
                 "&metadataHeaders=List-Unsubscribe&metadataHeaders=List-Id&metadataHeaders=Precedence",
                 token,
                 15,
@@ -1559,6 +1707,8 @@ def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float
             return None
         frm, subj, to_h, cc_h = "Unknown", "(No subject)", "", ""
         bulk = False
+        msg_id_h = in_reply = ""
+        refs_h: list[str] = []
         for h in (detail.get("payload") or {}).get("headers") or []:
             hn = str(h.get("name", "")).lower()
             if hn in ("list-unsubscribe", "list-id") or (
@@ -1573,10 +1723,27 @@ def _gmail_collect(token: str, known_ids: set[Any], window: int, deadline: float
                 to_h = str(h.get("value", to_h))
             elif hn == "cc":
                 cc_h = str(h.get("value", cc_h))
+            elif hn == "message-id":
+                msg_id_h = str(h.get("value", "")).strip()
+            elif hn == "in-reply-to":
+                in_reply = (str(h.get("value", "")).split() or [""])[0]
+            elif hn == "references":
+                refs_h = str(h.get("value", "")).split()[-6:]
+        labels = detail.get("labelIds") or []
+        text = str(detail.get("snippet") or subj)
+        if not bulk and not any(str(x).startswith("CATEGORY_") and x != "CATEGORY_PERSONAL" for x in labels):
+            # A person's mail: read the whole text (the snippet is only the first ~200 characters, so a task further down was missed).
+            try:
+                full = _gmail_get(f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}?format=full", token, 20)
+                body = chains.strip_quoted(_gmail_body_text(full.get("payload") or {}))
+                if body:
+                    text = body[:4000]
+            except Exception:
+                pass
         return {
-            "ext_id": mid, "msg_id": "", "frm": frm, "frm_addr": frm, "subj": subj,
-            "text": str(detail.get("snippet") or subj), "to_h": to_h, "cc_h": cc_h,
-            "bulk": bulk, "labels": detail.get("labelIds") or [],
+            "ext_id": mid, "msg_id": msg_id_h, "frm": frm, "frm_addr": frm, "subj": subj,
+            "text": text, "to_h": to_h, "cc_h": cc_h,
+            "bulk": bulk, "labels": labels, "thread_id": str(detail.get("threadId") or ""), "in_reply_to": in_reply, "refs": refs_h,
         }
 
     rows: list[dict[str, Any]] = []
@@ -2053,6 +2220,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 m_link = re.fullmatch(r"/documents/([^/]+)/link", path)
                 if path == "/documents/settings":
                     self._send_json(200, docs_service.drive_info(DATA_DIR))
+                elif path == "/documents/job":
+                    self._send_json(200, docs_service.job_notice(lib))
                 elif path == "/documents":
                     self._send_json(200, docs_service.listing(lib))
                 elif m_link:
@@ -2077,7 +2246,16 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     lim = int((urllib.parse.parse_qs(parsed.query).get("limit") or ["0"])[0])
                 except ValueError:
                     lim = 0
-                self._send_json(200, msgs[:lim] if lim > 0 else msgs)
+                self._send_json(200, chains.decorate(st, msgs[:lim] if lim > 0 else msgs))
+            elif path == "/threads":
+                qs = urllib.parse.parse_qs(parsed.query)
+                self._send_json(200, chains.list_chains(st, (qs.get("status") or [""])[0]))
+            elif re.fullmatch(r"/threads/[^/]+", path):
+                th = chains.store(st).get(urllib.parse.unquote(path.split("/")[2]))
+                if th is None:
+                    self._send_json(404, {"error": "Conversation not found"})
+                else:
+                    self._send_json(200, chains.detail(st, th))
             elif path == "/calls":
                 self._send_json(200, list(reversed(st["calls"])))
             elif path == "/ignored-senders":
@@ -2147,6 +2325,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                             if m["action_required"]:
                                 m["action_owner"] = "me"
                         if "status" in body and body["status"] in ("unread", "done", "replied", "archived"):
+                            if body["status"] != m.get("status"):
+                                chains.on_message_status(st, m, body["status"])
                             m["status"] = body["status"]
                         _save_state(st)
                         self._send_json(200, m)
@@ -2530,6 +2710,10 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     to_header=str(body.get("to_header", "")),
                     cc_header=str(body.get("cc_header", "")),
                     is_group=bool(body.get("is_group", False)),
+                    ext_thread=str(body.get("thread_id", "")),
+                    in_reply_to=str(body.get("in_reply_to", "")),
+                    refs=[str(x) for x in (body.get("references") or [])][:8] if isinstance(body.get("references"), list) else [],
+                    mid_header=str(body.get("message_id", "")),
                 )
                 _save_state(st)
                 self._send_json(200, row)
@@ -2575,6 +2759,17 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                 self._send_json(200, row)
                 return
 
+            m_thread = re.fullmatch(r"/threads/([^/]+)/status", path)
+            if m_thread:
+                th = chains.store(st).get(urllib.parse.unquote(m_thread.group(1)))
+                if th is None:
+                    self._send_json(404, {"error": "Conversation not found"})
+                    return
+                chains.set_status(st, th, str(body.get("status", "")), owner=str(body.get("owner", "")), note=str(body.get("note", "")))
+                _save_state(st)
+                self._send_json(200, chains.detail(st, th))
+                return
+
             m_send = re.fullmatch(r"/messages/(\d+)/send", path)
             if m_send:
                 mid = int(m_send.group(1))
@@ -2583,6 +2778,8 @@ class PersonaaHandler(BaseHTTPRequestHandler):
                     if m["id"] == mid:
                         reply_txt = str(body.get("reply_text", m["suggested_reply"]))
                         m["suggested_reply"] = reply_txt
+                        if m.get("status") != "replied":
+                            chains.on_message_status(st, m, "replied")
                         m["status"] = "replied"
                         if m.get("channel") == "email" and st["profile"].get("email_configured"):
                             ok_smtp, _ = _send_smtp_email(
@@ -3139,6 +3336,16 @@ def main() -> None:
     _call_archive()  # starts the background worker (call transcripts) and resumes unfinished jobs
     _sync_prompt_drive_folder()
     models.start(OLLAMA_URL, OLLAMA_MODEL)  # background: installs the large model when this PC can run it
+    try:  # messages stored before conversation chains existed are grouped now (rules only, no AI)
+        with STATE_LOCK:
+            st0 = _load_state()
+            n0 = chains.backfill(st0, addressee.owner_variants(str(st0["profile"].get("name", "")), _owner_aliases(st0["profile"])))
+            if n0:
+                _save_state(st0)
+        if n0:
+            print(f"Conversations  : grouped {n0} earlier messages into chains")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[chains] could not group earlier messages: {type(exc).__name__}: {exc}")
     if call_stt.status()["installed"]:  # load the speech model now so the first voice command is not slow
         threading.Thread(target=lambda: call_stt._get_model(_call_archive().models), daemon=True).start()
     print("=" * 68)

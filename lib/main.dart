@@ -14,6 +14,7 @@ import 'models/assistant_models.dart';
 import 'services/api_client.dart';
 import 'services/app_i18n.dart';
 import 'services/auto_sync_service.dart';
+import 'services/background_runner.dart';
 import 'services/device_bridge.dart';
 import 'services/shared_files.dart';
 import 'services/voice_assistant.dart';
@@ -23,6 +24,10 @@ import 'widgets/ui_kit.dart';
 void main() {
   runApp(const PersonalAssistantApp());
 }
+
+/// Started by the Android background service (a headless engine) after the app is closed; see BackgroundRunner.
+@pragma('vm:entry-point')
+Future<void> backgroundMain() => BackgroundRunner.run();
 
 class PersonalAssistantApp extends StatelessWidget {
   const PersonalAssistantApp({super.key});

@@ -165,3 +165,196 @@ def who_is_it_for(
     if is_group:
         return {"for": "group", "name": prefix, "why": "group message that names nobody"}
     return {"for": "unclear", "name": "", "why": "private message, no name"}
+
+
+# --------------------------------------------------------------------------- finer reading: role, assignees, mentions
+
+_PUNCT = r"[,،:;\-–!?.\n•*]"
+_TOK = re.compile(rf"@?[\w؀-ۿ'’]+|{_PUNCT}")
+_MODAL_AFTER = {
+    "please", "pls", "plz", "kindly", "to", "will", "should", "must", "can", "could", "would", "shall", "needs", "need", "needed", "is", "are", "has", "have", "had", "may", "might", "also",
+    "ممكن", "لو", "ارجو", "يرجي", "لازم", "يجب", "تقدر", "ابغاك", "ابيك", "راح", "سوف", "بيقوم", "سيقوم", "عليك", "مطلوب", "المطلوب", "تولي", "يتولي", "يتابع", "بتابع", "بترسل", "يرسل", "يراجع", "يعتمد", "وين", "متي", "هل", "كيف",
+}
+_OBJECT_PREPS = {
+    "to", "with", "from", "tell", "ask", "inform", "call", "contact", "cc", "ccd", "ccing", "bcc", "notify", "ping", "update", "told", "asked", "informed", "thank", "thanks", "including", "include", "attn", "regarding",
+    "send", "give", "show", "forward", "copy", "loop", "looping", "add", "adding", "about", "for", "by", "and",
+    "ل", "لل", "مع", "من", "الي", "عند", "قول", "بلغ", "ابلغ", "كلم", "اتصل", "تواصل", "عن", "سلم", "ارسل",
+}
+# "assigned to Ahmed", "action: Ahmed", "owner: Ahmed", "responsible: Ahmed" make the name the one who acts.
+_ASSIGN_BEFORE = {"assigned", "assign", "owner", "responsible", "action", "actions", "attention", "pic", "lead", "handled", "mentor", "approver", "reviewer", "المسؤول", "مسؤول", "المكلف", "اسناد", "المسند"}
+_STOP_AFTER_FIRST = _NOT_NAMES | _EVERYONE | {
+    "can", "could", "would", "will", "should", "shall", "may", "must", "please", "pls", "kindly", "are", "is", "do", "did", "have", "has", "had", "thanks", "and", "the", "to", "for", "what", "when", "where",
+    "how", "why", "need", "needs", "let", "send", "share", "check", "review", "approve", "sign", "call", "confirm", "update", "add", "ok", "from", "with", "about", "also", "has", "was", "were", "you", "your",
+}
+
+
+def _tokens_raw(text: str) -> list[str]:
+    return _TOK.findall(text or "")
+
+
+def _norm_tok(t: str) -> str:
+    n = lexicon.norm(t).lstrip("@").strip("'’")
+    return n
+
+
+def _role_of(tokens: list[str], i: int) -> str:
+    """"actor" when the name at tokens[i] is the one asked to act, "cc" when it is only copied, "object" when it is the target of
+    someone else's action ("tell Ahmed", "send to Ahmed"), else "ambiguous"."""
+    raw = tokens[i]
+    prev = _norm_tok(tokens[i - 1]) if i > 0 else ""
+    prev2 = _norm_tok(tokens[i - 2]) if i > 1 else ""
+    nxt = _norm_tok(tokens[i + 1]) if i + 1 < len(tokens) else ""
+    if raw.startswith("@"):
+        return "actor"
+    if prev in ("cc", "ccd", "ccing", "bcc") or (prev == ":" and prev2 in ("cc", "bcc")):
+        return "cc"
+    if prev in _ASSIGN_BEFORE or (prev in ("to", ":") and prev2 in _ASSIGN_BEFORE) or (prev in (":", "-", "–") and prev2 in _ASSIGN_BEFORE):
+        return "actor"
+    object_before = (prev in _OBJECT_PREPS or (len(prev) > 3 and prev[0] in "وف" and prev[1:] in _OBJECT_PREPS)) and prev != "and"
+    if prev == "and" or prev == "و":  # "Khalid and Ahmed, please ..." / "Khalid, Ahmed to send"
+        j = i - 2
+        while j >= 0 and _norm_tok(tokens[j]) in (",", "،"):
+            j -= 1
+        object_before = False
+    after_ask = nxt in _MODAL_AFTER or bool(re.fullmatch(_PUNCT, nxt or "x")) and nxt in (",", "،", ":", "-", "–")
+    if after_ask and not object_before:
+        return "actor"
+    at_start = i == 0 or prev in (".", "\n", "!", "?", "•", "*", ";", ":")
+    if at_start and nxt and not object_before:  # "Ahmed review the contract" / "احمد راجع العقد": a name opening a clause is who acts
+        return "actor"
+    return "object" if object_before else "ambiguous"
+
+
+def owner_role(text: str, variants: set[str]) -> str:
+    """How the owner appears in the text: "actor" (asked to act), "ambiguous", "cc", "object" (just referred to) or "" (absent)."""
+    toks = _tokens_raw(text)
+    best = ""
+    rank = {"": 0, "object": 1, "cc": 2, "ambiguous": 3, "actor": 4}
+    for i, t in enumerate(toks):
+        n = _norm_tok(t)
+        base = {n} | ({n[2:]} if n.startswith("ال") and len(n) > 4 else set()) | ({n[1:]} if len(n) > 3 and n[0] in "لبوفك" else set())
+        if base & variants:
+            r = _role_of(toks, i)
+            if rank[r] > rank[best]:
+                best = r
+    return best
+
+
+def other_actors(text: str, variants: set[str]) -> list[str]:
+    """Names (not the owner) that the text asks to act: "Khalid, please...", "@Sara", "Ahmed to send", "Sara and Omar will...", "يا فهد ..."."""
+    toks = _tokens_raw(text)
+    out: list[str] = []
+    for i, t in enumerate(toks):
+        n = _norm_tok(t)
+        if not n or len(n) < 2 or n in variants or n in _NOT_NAMES or n in _EVERYONE or n in _STOP_AFTER_FIRST or n in _ASSIGN_BEFORE:
+            continue
+        if i > 0 and _norm_tok(toks[i - 1]) in variants:  # the surname right after the owner's first name ("Ahmed Ali")
+            continue
+        latin_cap = t.lstrip("@")[:1].isupper() and t.lstrip("@").isascii() and len(n) >= 3
+        known_ar = bool(re.match(r"^[؀-ۿ]+$", n)) and n in _VARIANTS
+        if not (t.startswith("@") or latin_cap or known_ar):
+            continue
+        # a sentence-initial capitalised word is only a name when it is a known first name or has a name-like role after it
+        if _role_of(toks, i) == "actor":
+            name = t.lstrip("@")
+            if name not in out:
+                out.append(name)
+    return out[:6]
+
+
+def _lines_about(text: str, variants: set[str], names: list[str]) -> tuple[list[str], list[str]]:
+    mine: list[str] = []
+    theirs: list[str] = []
+    for ln in re.split(r"(?<=[.!?؟])\s+|\n+", text or ""):
+        s = ln.strip()
+        if not s or len(s) < 4:
+            continue
+        toks = {_norm_tok(t) for t in _tokens_raw(s)}
+        toks |= {x[1:] for x in toks if len(x) > 3 and x[0] in "لبوفك"}
+        if toks & variants:
+            mine.append(s[:220])
+        elif any(lexicon.norm(n) in toks for n in names):
+            theirs.append(s[:220])
+    return mine[:3], theirs[:3]
+
+
+def _other_surname(text: str, owner_name: str, variants: set[str]) -> str:
+    """"Ahmed Ali" when the owner is "Ahmed Qanadeely": the same first name with another surname is another person."""
+    parts = [p for p in re.split(r"\s+", owner_name.strip()) if p]
+    if len(parts) < 2:
+        return ""
+    first = lexicon.norm(parts[0])
+    own_rest = {lexicon.norm(p) for p in parts[1:]}
+    fvars = _VARIANTS.get(first, frozenset({first}))
+    for m in re.finditer(r"(?<![\w])(?=@?([A-Za-z][A-Za-z'\-]{1,19})\s+([A-Z][A-Za-z'\-]{2,19})\b)", text or ""):
+        a, b = lexicon.norm(m.group(1)), lexicon.norm(m.group(2))
+        if a in fvars and b not in own_rest and b not in _STOP_AFTER_FIRST and b not in variants:
+            return f"{m.group(1)} {m.group(2)}"
+    return ""
+
+
+def analyze(
+    text: str,
+    owner_name: str,
+    owner_email: str = "",
+    aliases: list[str] | None = None,
+    phone: str = "",
+    to_header: str = "",
+    cc_header: str = "",
+    is_group: bool = False,
+) -> dict[str, Any]:
+    """who_is_it_for() plus the detail the Inbox shows and the AI is given:
+
+    role      to | cc | list (not in To/Cc: distribution list or Bcc) | named | group | direct
+    n_to      how many people are in the To line (e-mail)
+    mentioned the owner is referred to but not asked to act ("tell Ahmed", "cc Ahmed")
+    others    other people the text asks to act
+    owner_lines / other_lines   the sentences about the owner / about others (so a long mail is read by line)
+    for       "shared" is added: sent to several people and names none of them
+    """
+    base = who_is_it_for(text, owner_name, owner_email, aliases, phone, to_header, cc_header, is_group)
+    variants = owner_variants(owner_name, aliases)
+    email = owner_email.strip().lower()
+    phone_tail = re.sub(r"\D", "", phone)[-8:] if phone else ""
+    has_identity = bool(variants or email)
+    prefix, body = strip_group_prefix(text) if is_group else ("", text)
+    out: dict[str, Any] = dict(base)
+    out.update(role="direct", n_to=0, mentioned=False, others=[], owner_lines=[], other_lines=[])
+    role_in_text = owner_role(body, variants) if variants else ""
+    others = other_actors(body, variants) if has_identity else []
+    out["others"] = others
+    out["owner_lines"], out["other_lines"] = _lines_about(body, variants, others)
+
+    in_to = in_cc = False
+    n_to = 0
+    if to_header.strip() and has_identity:
+        in_to = _mentions(to_header, variants, email, phone_tail)
+        in_cc = bool(cc_header.strip()) and _mentions(cc_header, variants, email, phone_tail)
+        n_to = len([x for x in re.split(r"[;,]", to_header) if x.strip()])
+        out["n_to"] = n_to
+        out["role"] = "to" if in_to else ("cc" if in_cc else "list")
+    elif is_group:
+        out["role"] = "group"
+
+    # 1. a greeting names someone else, but the text also asks the owner to act ("Khalid, send X. Ahmed, approve Y.")
+    if base["for"] == "other" and role_in_text == "actor":
+        out.update({"for": "me", "name": "", "why": "also asked to act in the text" + (f" (with {', '.join(others)})" if others else "")})
+        out["role"] = "named"
+    # 2. the owner's name is only referred to ("tell Ahmed", "cc Ahmed") in a message that is not clearly his
+    elif base["for"] == "me" and role_in_text in ("object", "cc") and base["why"] == "owner named in the text" and (is_group or n_to > 1 or (in_cc and not in_to)):
+        out.update({"for": "group" if is_group else "other", "name": others[0] if others else "", "why": "mentions the owner without asking him to act", "mentioned": True})
+    elif base["for"] == "me" and base["why"] in ("named in the greeting", "owner named in the text") and role_in_text == "actor":
+        out["role"] = "named"
+    # 3. the same first name with another surname is another person ("Ahmed Ali, please ...")
+    if out["for"] == "me" and (is_group or n_to > 1) and base["why"] in ("named in the greeting", "owner named in the text"):
+        diff = _other_surname(body, owner_name, variants)
+        if diff and role_in_text != "actor" or (diff and re.match(rf"^\W*@?{re.escape(diff.split()[0])}\b", body, re.I)):
+            out.update({"for": "other", "name": diff, "why": f"{diff} is another person with the same first name"})
+    # 4. sent to several people and names none: it is shared, the ask may be for someone else
+    if out["for"] == "unclear" and in_to and n_to > 1:
+        out.update({"for": "shared", "why": f"sent to {n_to} people and names none of them"})
+    if out["for"] == "other" and out["role"] == "list" and not out["why"].startswith("Cc"):
+        out["why"] = "not in the To or Cc line (distribution list or Bcc)"
+    if role_in_text in ("object", "cc"):
+        out["mentioned"] = True
+    return out

@@ -776,6 +776,26 @@ class ApiClient {
   Future<Map<String, dynamic>> documentSettings() => _callJson('GET', '/documents/settings', seconds: 10);
   Future<Map<String, dynamic>> saveDocumentSettings(Map<String, dynamic> patch) =>
       _callJson('POST', '/documents/settings', body: patch, seconds: 15);
+  /// Conversation chains (PC mode): [status] is '' (all), 'active' (open / waiting / with someone else), or one status.
+  Future<List<Map<String, dynamic>>> fetchThreads({String status = 'active'}) async {
+    if (isStandalone) return const [];
+    final res = await http
+        .get(Uri.parse('$_base/threads?status=$status'), headers: _headers)
+        .timeout(const Duration(seconds: 20));
+    if (res.statusCode != 200) {
+      _fail('Load conversations', res);
+    }
+    return [for (final e in jsonDecode(res.body) as List<dynamic>) if (e is Map) Map<String, dynamic>.from(e)];
+  }
+
+  /// One chain with every message in it, including the original text of each.
+  Future<Map<String, dynamic>> fetchThread(String id) => _callJson('GET', '/threads/${Uri.encodeComponent(id)}', seconds: 20);
+
+  Future<Map<String, dynamic>> setThreadStatus(String id, String status, {String owner = '', String note = ''}) =>
+      _callJson('POST', '/threads/${Uri.encodeComponent(id)}/status', body: {'status': status, 'owner': owner, 'note': note}, seconds: 15);
+
+  /// The latest document the PC is building (or finished) in the background; {"job": null} when none.
+  Future<Map<String, dynamic>> documentJob() => _callJson('GET', '/documents/job', seconds: 10);
   Future<Map<String, dynamic>> driveConnect() => _callJson('POST', '/drive/connect', seconds: 15);
   Future<Map<String, dynamic>> driveDisconnect() => _callJson('POST', '/drive/disconnect', seconds: 15);
 

@@ -10,6 +10,7 @@ import '../services/device_bridge.dart';
 import '../services/local_engine.dart';
 import '../services/voice_assistant.dart';
 import '../services/agent_prompts.dart';
+import '../widgets/chain_widgets.dart';
 import '../widgets/prompt_buttons.dart';
 import '../widgets/ui_kit.dart';
 import 'calls_screen.dart';
@@ -674,7 +675,9 @@ class _InboxScreenState extends State<InboxScreen> {
                       style: tt.bodySmall?.copyWith(fontWeight: FontWeight.w600, color: const Color(0xFFEF6C00)),
                     ),
                   ],
+                  ChainBar(m: m, api: widget.api, onChanged: () => _load(showSpinner: false)),
                   if (expanded) ...[
+                    ActionBlocks(m: m),
                     if (m.analysis.isNotEmpty) ...[
                       const SizedBox(height: 10),
                       Container(
@@ -853,11 +856,18 @@ class _InboxScreenState extends State<InboxScreen> {
                   onSelected: (v) {
                     if (v == 'select') _startSelect();
                     if (v == 'ignored') _showIgnoredSenders();
+                    if (v == 'chains') {
+                      Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => ThreadsScreen(api: widget.api)));
+                    }
                   },
                   itemBuilder: (_) => [
                     PopupMenuItem(
                       value: 'select',
                       child: Text(AppI18n.t('Select messages', 'تحديد رسائل')),
+                    ),
+                    PopupMenuItem(
+                      value: 'chains',
+                      child: Text(AppI18n.t('Conversations (who has what)', 'المحادثات (من عليه ماذا)')),
                     ),
                     PopupMenuItem(
                       value: 'ignored',

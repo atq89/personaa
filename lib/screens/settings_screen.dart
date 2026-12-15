@@ -14,6 +14,7 @@ import '../services/voice_assistant.dart';
 import '../services/voice_service.dart';
 import '../services/wake_word_bridge.dart';
 import '../widgets/call_transcripts_panel.dart';
+import '../widgets/background_panel.dart';
 import '../widgets/documents_panel.dart';
 import '../widgets/ui_kit.dart';
 import '../widgets/wake_word_panel.dart';
@@ -1103,6 +1104,12 @@ class _SettingsScreenState extends State<SettingsScreen> with WidgetsBindingObse
             title: AppI18n.t('Call transcripts', 'نسخ المكالمات'),
             subtitle: AppI18n.t('Arabic and English text, summary and suggested actions', 'نص عربي وإنجليزي وملخص وإجراءات مقترحة'),
             children: [CallTranscriptsPanel(api: widget.api)],
+          ),
+          _section(
+            icon: Icons.notifications_active_outlined,
+            title: AppI18n.t('Background mode', 'وضع الخلفية'),
+            subtitle: AppI18n.t('Keep checking and notifying after you close the app', 'متابعة المراقبة والتنبيه بعد إغلاق التطبيق'),
+            children: const [BackgroundPanel()],
           ),
           _section(
             icon: Icons.folder_copy_outlined,

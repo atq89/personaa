@@ -343,6 +343,8 @@ class MainActivity : FlutterFragmentActivity(), TextToSpeech.OnInitListener {
         MissedCallAutoReply.ensureWatching(this)
         VoiceAlarms.rearm(this)
         if (WakeWord.enabled(this) && !WakeWordService.isRunning()) WakeWord.start(this)
+        BackgroundChannel.register(flutterEngine.dartExecutor.binaryMessenger, this)
+        BackgroundService.start(this)
 
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, notifChannelName)
             .setMethodCallHandler { call, result ->
